@@ -27,7 +27,7 @@ ENV_DART="$SCRIPT_DIR/lib/core/env.dart"
 [[ -f "$ENV_FILE" ]] || { echo "env file not found: $ENV_FILE" >&2; exit 1; }
 
 # names declared in env.dart
-ALLOWED=" $(grep -o "fromEnvironment('[A-Z0-9_]*')" "$ENV_DART" | sed "s/fromEnvironment('//; s/')//" | tr '\n' ' ') "
+ALLOWED=" $(grep -o "fromEnvironment('[A-Z0-9_]*'" "$ENV_DART" | sed "s/fromEnvironment('//; s/'//" | tr '\n' ' ') "
 
 # environment of the .env file
 ENVIRONMENT="$(grep -E '^[[:space:]]*EXPO_PUBLIC_ENVIRONMENT=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '\r"'"'" || true)"

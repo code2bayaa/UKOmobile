@@ -25,6 +25,7 @@ const String kFetchImageQuery = r'''
               data {
                   id
                   path
+                  logo
               }
               meta_data {
                   type
@@ -50,6 +51,7 @@ const String kAddImageMutation = r'''
               data {
                   id
                   path
+                  logo
               }
               meta_data {
                   id

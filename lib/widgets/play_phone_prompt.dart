@@ -13,7 +13,7 @@ class PlayPhonePrompt extends StatelessWidget {
   /// Defaults to PillButton's width (49% of the screen).
   final double? width;
 
-  static const message = 'Add a phone number from Africa, Australia or Brazil to play';
+  static const message = 'Not available in your region';
 
   @override
   Widget build(BuildContext context) {

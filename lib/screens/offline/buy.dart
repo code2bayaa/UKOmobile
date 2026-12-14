@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:mobile_scanner/mobile_scanner.dart';
 
+import '../../core/http.dart';
 import '../../core/theme.dart';
 import '../../core/util.dart';
 import '../../routes.dart';
@@ -89,7 +90,7 @@ class _BuyVideoScreenState extends State<BuyVideoScreen> {
     for (final host in hosts) {
       final base = 'http://$host:$port';
       try {
-        final res = await http.get(Uri.parse('$base/uko-sale/offer?code=$code')).timeout(const Duration(seconds: 4));
+        final res = await Http.client.get(Uri.parse('$base/uko-sale/offer?code=$code')).timeout(const Duration(seconds: 4));
         if (res.statusCode == 200) {
           final j = jsonDecode(res.body);
           if (j is Map && j['status'] == true) {
@@ -199,7 +200,7 @@ class _BuyVideoScreenState extends State<BuyVideoScreen> {
       if (offer['has_subtitle'] == true) {
         subtitle = await OfflineStore.downloadFile('subtitle', '$base/uko-sale/subtitle?$q', key).catchError((_) => null);
       }
-      final saved = await OfflineStore.saveVideo(video, subtitle, image, offer['data'], key, format);
+      final saved = await OfflineStore.saveVideo(video, subtitle, image, offer['data'], key, format, ticket: ticket);
       if (!saved.status) throw Exception(saved.error ?? 'could not save');
       if (_saleId != null) await SalesApi.delivered(_saleId!);
       if (mounted) {

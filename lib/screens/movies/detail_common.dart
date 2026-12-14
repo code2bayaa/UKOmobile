@@ -45,6 +45,7 @@ const String kMoviePayloadQuery = r'''
                     data {
                         id
                         path
+                        logo
                     }
                     meta_data {
                         type
@@ -76,15 +77,28 @@ const String kMoviePayloadQuery = r'''
                     budget
                     status
                     origin_country
+                    producer_id
+                    producers_id
                     production_companies {
                         id
+                        producer_id
                         name
+                        logo_path
+                        origin_country
                     }
                     tagline
                     vote_average
                     vote_count
                     url {
                         fileName
+                    }
+                    player {
+                        type
+                        index
+                        quality
+                        stream
+                        size
+                        token
                     }
                     success
                     error
@@ -141,6 +155,7 @@ const String kAddImageMutation = r'''
                 data {
                     id
                     path
+                    logo
                 }
                 meta_data {
                     id
@@ -217,6 +232,8 @@ const String kAddMovieMutation = r'''
             ) {
                 success
                 message
+                producer_id
+                producers_id
             }
         }
     ''';
@@ -281,8 +298,25 @@ String pickBestImagePath(Map<String, dynamic> json) {
   return path;
 }
 
-/// Fetches TMDB images, stores the chosen path via addImage and returns it.
-Future<String> freshImagePath({
+/// Picks the English (`iso_639_1 == "en"`) logo `file_path` from TMDB `/images`,
+/// falling back to the tallest logo `file_path` when no English logo exists.
+String? pickBestLogoPath(Map<String, dynamic> json) {
+  final logos = asMapList(json['logos']);
+  if (logos.isEmpty) return null;
+  final en = logos.where((e) => e['iso_639_1'] == 'en' && truthy(e['file_path'])).firstOrNull;
+  if (en != null) return '${en['file_path']}';
+  num maxH = toNum(logos.first['height']);
+  for (final e in logos) {
+    final h = toNum(e['height']);
+    if (h > maxH) maxH = h;
+  }
+  final hit = logos.firstWhere((e) => toNum(e['height']) == maxH, orElse: () => const {});
+  final p = hit['file_path']?.toString();
+  return (p != null && p.isNotEmpty) ? p : null;
+}
+
+/// Fetches TMDB images, stores the chosen path and logo via addImage and returns both.
+Future<({String path, String? logo})> freshImageAndLogo({
   required String movieDb,
   required String apiKey,
   required MediaKind kind,
@@ -292,6 +326,7 @@ Future<String> freshImagePath({
   final json = await Http.getJson('$movieDb${kind.api}/$idStr/images?api_key=$apiKey');
   final data = json is Map ? Map<String, dynamic>.from(json) : <String, dynamic>{};
   final path = pickBestImagePath(data);
+  final logo = pickBestLogoPath(data);
   Gql.mutate(kAddImageMutation, {
     'meta_data': {
       // RN hard-coded "movie" here in both screens while querying "tv" — see report.
@@ -300,9 +335,27 @@ Future<String> freshImagePath({
       'episode': -1,
       'id': idInt ?? -1,
     },
-    'data': {'id': data['id'], 'path': path},
+    'data': {'id': data['id'], 'path': path, if (logo != null && logo.isNotEmpty) 'logo': logo},
   });
-  return path;
+  return (path: path, logo: logo);
+}
+
+/// Fetches TMDB images, stores the chosen path via addImage and returns it.
+Future<String> freshImagePath({
+  required String movieDb,
+  required String apiKey,
+  required MediaKind kind,
+  required String idStr,
+  required int? idInt,
+}) async {
+  final res = await freshImageAndLogo(
+    movieDb: movieDb,
+    apiKey: apiKey,
+    kind: kind,
+    idStr: idStr,
+    idInt: idInt,
+  );
+  return res.path;
 }
 
 /// TMDB crew entry reduced to the fields CREW_INPUT declares.

@@ -46,7 +46,7 @@ class _ReactionsScreenState extends State<ReactionsScreen> {
         _message = null;
         _parties = (res['parties'] as List? ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
       } else {
-        _message = '${res['message'] ?? 'Could not load reactions'}';
+        _message = '${res['message'] ?? 'Could not load watch parties'}';
         _parties ??= [];
       }
     });
@@ -71,10 +71,10 @@ class _ReactionsScreenState extends State<ReactionsScreen> {
           const Row(children: [
             Icon(Icons.groups, color: UkoColors.yellow),
             SizedBox(width: 8),
-            Text('Reactions', style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
+            Text('Watch Parties', style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
           ]),
           const SizedBox(height: 4),
-          const Text('Watch along live with camera, mic and chat. Start one from any movie or episode with "start a reaction".',
+          const Text('Watch along live with camera, mic and chat. Start one from any movie or episode with "start a watch party".',
               style: TextStyle(color: Colors.white60, fontSize: 13)),
           const SizedBox(height: 14),
           Row(children: [
@@ -112,7 +112,7 @@ class _ReactionsScreenState extends State<ReactionsScreen> {
           if (parties != null && parties.isEmpty && _message == null)
             const Padding(
               padding: EdgeInsets.only(top: 30),
-              child: Text('No public reactions right now. Start one from a movie or episode.',
+              child: Text('No public watch parties right now. Start one from a movie or episode.',
                   style: TextStyle(color: Colors.white54)),
             ),
           for (final p in parties ?? const <Map<String, dynamic>>[]) _card(p),
@@ -176,7 +176,8 @@ class _ReactionsScreenState extends State<ReactionsScreen> {
             const SizedBox(height: 2),
             Text('Hosted by ${p['host']}', style: const TextStyle(color: Colors.white70, fontSize: 13)),
             Text('$members / $max watching', style: const TextStyle(color: Colors.white70, fontSize: 13)),
-            Text(fee > 0 ? '$fee credits to join' : 'Free to join', style: const TextStyle(color: UkoColors.yellow, fontSize: 13)),
+            Text(fee > 0 ? '200 + $fee credits to join' : '200 credits to join',
+                style: const TextStyle(color: UkoColors.yellow, fontSize: 13)),
             const SizedBox(height: 10),
             SizedBox(
               width: double.infinity,

@@ -9,7 +9,6 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/theme.dart';
 import '../../core/util.dart';
-import '../../routes.dart';
 import '../../services/sales_api.dart';
 import '../../services/share_server.dart';
 import 'file_system.dart';
@@ -23,7 +22,7 @@ class SellVideoScreen extends StatefulWidget {
 }
 
 class _SellVideoScreenState extends State<SellVideoScreen> {
-  final _price = TextEditingController(text: '50');
+  final _price = TextEditingController(text: '30');
   Map<String, dynamic>? _record;
   Map<String, dynamic>? _offer;
   ShareServer? _server;
@@ -149,7 +148,33 @@ class _SellVideoScreenState extends State<SellVideoScreen> {
           TextField(
             controller: _price,
             keyboardType: TextInputType.number,
-            decoration: const InputDecoration(prefixText: 'KSh ', hintText: '50'),
+            decoration: const InputDecoration(prefixText: 'KSh ', hintText: '30'),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [30, 50, 100].map((p) {
+              final selected = _price.text == '$p';
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ChoiceChip(
+                  label: Text('KSh $p'),
+                  selected: selected,
+                  selectedColor: UkoColors.yellow,
+                  labelStyle: TextStyle(
+                    color: selected ? Colors.black : UkoColors.text,
+                    fontWeight: FontWeight.bold,
+                  ),
+                  onSelected: (v) {
+                    if (v) {
+                      setState(() {
+                        _price.text = '$p';
+                      });
+                    }
+                  },
+                ),
+              );
+            }).toList(),
           ),
           const SizedBox(height: 8),
           Text(
@@ -159,7 +184,7 @@ class _SellVideoScreenState extends State<SellVideoScreen> {
           ),
           const SizedBox(height: 4),
           const Text(
-            'You get 70% of every sale in your sales balance, withdrawable to M-PESA. UKO keeps 30%.',
+            'Each offline download share splits 40% to your Business account / sales balance, 30% to the Studio or Producer, and 30% to UKO.',
             style: TextStyle(color: UkoColors.divider, fontSize: 13),
           ),
           if (_error != null) ...[
@@ -237,9 +262,6 @@ class _SellVideoScreenState extends State<SellVideoScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Sell this video'),
-        actions: [
-          TextButton(onPressed: () => Nav.push(context, Routes.offlineSales), child: const Text('My sales')),
-        ],
       ),
       body: SafeArea(
         child: _record == null

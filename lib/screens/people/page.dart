@@ -8,6 +8,7 @@ import '../../core/util.dart';
 import '../../routes.dart';
 import '../../services/graphql.dart';
 import '../../services/keys.dart';
+import '../../services/region.dart';
 import '../../widgets/common.dart';
 import '../../widgets/eden_image.dart';
 import '../../widgets/picture.dart';
@@ -146,8 +147,9 @@ const _peopleApis = <String, String>{
 
 /// Eden studios' own cast & crew, most followed first - served by the database
 /// service (POST /database/people/eden), not TMDB. Shown above the TMDB rows.
+const _sponsoredIndex = 'sponsored';
 const _edenIndex = 'eden_studios';
-const _peopleOrder = [_edenIndex, 'trending', 'popular'];
+const _peopleOrder = [_sponsoredIndex, _edenIndex, 'trending', 'popular'];
 
 class PeoplePageScreen extends StatefulWidget {
   const PeoplePageScreen({super.key});
@@ -166,10 +168,20 @@ class _PeoplePageScreenState extends State<PeoplePageScreen> {
     _initPeople(runContent: const ['trending', 'popular'], page: 1, adjustable: true);
   }
 
-  /// One page (20) of Eden people ranked by followers.
+  /// One page (20) of Eden people ranked by followers (with sponsored celebrities first).
   Future<void> _loadEden(int page) async {
-    final res = await Http.postJson(Api.edenPeople, {'page': page});
+    final region = await viewerRegionCode();
+    final res = await Http.postJson(Api.edenPeople, {'page': page, 'region': region});
     if (res is! Map || res['success'] != true) return;
+    final sponsored = asMapList(res['sponsored']);
+    if (sponsored.isNotEmpty) {
+      _upsert(_sponsoredIndex, {
+        'results': sponsored,
+        'page': 1,
+        'total_pages': 1,
+        'total_results': sponsored.length,
+      });
+    }
     final results = asMapList(res['results']);
     // no Eden people yet - keep the row off the page
     if (results.isEmpty && page == 1) return;
@@ -393,27 +405,29 @@ class _PeoplePageScreenState extends State<PeoplePageScreen> {
         final item = _people[i];
         final index = '${item['index'] ?? ''}';
         final results = asMapList(item['results']);
+        final isEdenRow = index == _edenIndex || index == _sponsoredIndex;
         return Column(
           key: ValueKey('people-$index'),
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             SectionHeader(index.replaceFirst('_', ' ')),
-            SweetPage(
-              key: ValueKey('people-page-$index'),
-              page: toNum(item['page']).toInt() == 0 ? 1 : toNum(item['page']).toInt(),
-              totalPages: toNum(item['total_pages']).toInt(),
-              onPageChange: (newPage) => index == _edenIndex
-                  ? _loadEden(newPage)
-                  : _initializePeople(
-                runContent: [index],
-                adjustable: true,
-                page: newPage,
-                genreId: '',
-                regionId: '',
-                languageId: '',
-                yearId: 0,
+            if (index != _sponsoredIndex)
+              SweetPage(
+                key: ValueKey('people-page-$index'),
+                page: toNum(item['page']).toInt() == 0 ? 1 : toNum(item['page']).toInt(),
+                totalPages: toNum(item['total_pages']).toInt(),
+                onPageChange: (newPage) => index == _edenIndex
+                    ? _loadEden(newPage)
+                    : _initializePeople(
+                  runContent: [index],
+                  adjustable: true,
+                  page: newPage,
+                  genreId: '',
+                  regionId: '',
+                  languageId: '',
+                  yearId: 0,
+                ),
               ),
-            ),
             SizedBox(
               height: 250,
               child: ListView.builder(
@@ -426,8 +440,9 @@ class _PeoplePageScreenState extends State<PeoplePageScreen> {
                   child: _PersonCard(
                     person: results[j],
                     width: itemWidth,
-                    eden: index == _edenIndex,
-                    onTap: () => _open(results[j], eden: index == _edenIndex),
+                    eden: isEdenRow,
+                    sponsored: index == _sponsoredIndex || results[j]['sponsored'] == true,
+                    onTap: () => _open(results[j], eden: isEdenRow),
                   ),
                 ),
               ),
@@ -443,11 +458,12 @@ class _PeoplePageScreenState extends State<PeoplePageScreen> {
 /// star + popularity | known_for_department. Eden people show their follower
 /// count in place of the TMDB popularity.
 class _PersonCard extends StatelessWidget {
-  const _PersonCard({required this.person, required this.width, required this.onTap, this.eden = false});
+  const _PersonCard({required this.person, required this.width, required this.onTap, this.eden = false, this.sponsored = false});
   final Map<String, dynamic> person;
   final double width;
   final VoidCallback onTap;
   final bool eden;
+  final bool sponsored;
 
   @override
   Widget build(BuildContext context) {
@@ -463,9 +479,35 @@ class _PersonCard extends StatelessWidget {
             SizedBox(
               height: 180,
               width: double.infinity,
-              child: eden
-                  ? EdenImage(path: profile is String ? profile : '')
-                  : Picture(picture: profile is String ? profile : ''),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  eden
+                      ? EdenImage(path: profile is String ? profile : '')
+                      : Picture(picture: profile is String ? profile : ''),
+                  if (sponsored)
+                    Positioned(
+                      left: 6,
+                      top: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: UkoColors.yellow,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: const Text(
+                          'SPONSORED',
+                          style: TextStyle(
+                            color: Colors.black,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.6,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
             SizedBox(
               height: 25,

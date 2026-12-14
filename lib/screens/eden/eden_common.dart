@@ -76,6 +76,7 @@ Future<List<Map<String, dynamic>>> fetchEdenEpisodes(dynamic seriesId) async {
 Future<bool> canPlayWithCredits(BuildContext context, dynamic id) async {
   var hasCredits = false;
   var hasPaid = false;
+  var rentElapsed = false;
   final email = await Prefs.user;
   // a guest has no credits to check - ask them to sign up (widgets/no_credits.dart)
   if (email == null || email.isEmpty) {
@@ -89,7 +90,7 @@ Future<bool> canPlayWithCredits(BuildContext context, dynamic id) async {
       hasPaid = true;
       showUkoSnack(context, 'success', 'rent paid ${paid['message']}');
     } else if (paid['message'] == 'day for movie credits ended') {
-      showUkoSnack(context, 'error', 'rent elapsed ${paid['message']}');
+      rentElapsed = true;
     }
   }
   final credits =
@@ -97,8 +98,17 @@ Future<bool> canPlayWithCredits(BuildContext context, dynamic id) async {
   if (!context.mounted) return false;
   if (credits is Map && toNum(credits['sum']) > 49) hasCredits = true;
   if (!hasCredits && !hasPaid) {
-    showUkoSnack(context, 'error', 'NO CREDITS add more credits');
+    showUkoSnack(
+      context,
+      'error',
+      rentElapsed
+          ? 'NO CREDITS — previous 1-day rental elapsed, add more credits'
+          : 'NO CREDITS add more credits',
+    );
     return false;
+  }
+  if (rentElapsed && !hasPaid) {
+    showUkoSnack(context, 'info', 'Rent elapsed — re-renting with 50 credits...');
   }
   return true;
 }

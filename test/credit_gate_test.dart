@@ -63,6 +63,11 @@ void main() {
       testWidgets('$name -> credit items ${shows ? 'shown' : 'hidden'}', (tester) async {
         await tester.runAsync(() => signIn(user: user, iso: iso));
         await openDrawer(tester);
+        await tester.scrollUntilVisible(
+          find.text('following'),
+          200,
+          scrollable: find.descendant(of: find.byType(Drawer), matching: find.byType(Scrollable)),
+        );
         expect(find.text('earn credit'), shows ? findsOneWidget : findsNothing);
         expect(find.text('subscribe'), shows ? findsOneWidget : findsNothing);
         expect(find.text('following'), findsOneWidget);

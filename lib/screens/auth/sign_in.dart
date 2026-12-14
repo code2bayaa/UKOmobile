@@ -1,27 +1,41 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/env.dart';
 import '../../core/http.dart';
+import '../../core/theme.dart';
 import '../../core/util.dart';
 import '../../routes.dart';
+import '../../services/google_auth.dart';
 import '../../services/prefs.dart';
 import '../../services/remote.dart';
 import '../../services_ext/report.dart';
 import '../../widgets/common.dart';
 import '../../widgets/sign_in_required.dart';
 import 'form_field.dart';
-import '../../core/theme.dart';
 
-/// Port of app/index.tsx (sign-in by account number).
+/// Port of app/index.tsx (sign-in by account number) paired with Sign in with Google.
 class SignInScreen extends StatefulWidget {
-  const SignInScreen({super.key, this.params = const {}});
+  const SignInScreen({
+    super.key,
+    this.params = const {},
+    this.googleTokenProvider,
+    this.postJson,
+  });
 
   /// [SignInReturn.next] / [SignInReturn.nextParams]: the screen to open after signing in
   /// (set by SignInRequired, movies PRD #5).
   final Map<String, dynamic> params;
+
+  /// Optional test hook returning a Google ID token (null simulates user cancel).
+  final Future<String?> Function()? googleTokenProvider;
+
+  /// Optional test hook replacing [Http.postJson].
+  final Future<dynamic> Function(String url, Object body)? postJson;
 
   @override
   State<SignInScreen> createState() => _SignInScreenState();
@@ -35,6 +49,11 @@ class _SignInScreenState extends State<SignInScreen> {
 
   final _account = TextEditingController();
   bool _loading = false;
+  bool _googleLoading = false;
+
+  Future<dynamic> _post(String url, Object body) => widget.postJson != null
+      ? widget.postJson!(url, body)
+      : Http.postJson(url, body, headers: const {'Content-Type': 'application/json'});
 
   @override
   void initState() {
@@ -44,7 +63,8 @@ class _SignInScreenState extends State<SignInScreen> {
 
   /// Auto-redirect when the stored user is still logged in.
   Future<void> _authentication() async {
-    final res = await Http.postJson(Api.apiUrl, {'email': await Prefs.user});
+    if (Api.apiUrl.isEmpty) return;
+    final res = await _post(Api.apiUrl, {'email': await Prefs.user});
     if (!mounted) return;
     if (res is Map && truthy(res['status']) && res['message'] == 'logged in') {
       RemoteService.instance.joinRoom();
@@ -79,7 +99,52 @@ class _SignInScreenState extends State<SignInScreen> {
 
   int _int(dynamic v) => v is num ? v.toInt() : int.tryParse('$v') ?? 0;
 
+  Future<void> _handleGoogleSignIn() async {
+    if (_loading || _googleLoading) return;
+    setState(() => _googleLoading = true);
+    try {
+      if (widget.postJson == null && Api.googleSignin.isEmpty) {
+        _alert('error', 'Google sign-in endpoint is not configured');
+        return;
+      }
+      final credential = await (widget.googleTokenProvider != null
+          ? widget.googleTokenProvider!()
+          : GoogleAuth.signInForIdToken());
+      if (credential == null || credential.isEmpty) {
+        _alert(
+          'Google sign-in',
+          'Google sign-in was cancelled. If you selected an email and nothing happened, check that this app package and SHA-1 are registered in Google Cloud Console.',
+        );
+        return;
+      }
+
+      final platform = kIsWeb
+          ? 'web'
+          : (defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android');
+      final data = await _post(Api.googleSignin, {
+        'credential': credential,
+        'platform': platform,
+      });
+      if (data == null) throw Exception('google sign-in request failed');
+
+      if (data is Map && truthy(data['status'])) {
+        await _finishSignIn(data);
+        return;
+      }
+      final msg = data is Map ? (data['message'] ?? data['error']) : null;
+      _alert('error', (msg is String && msg.isNotEmpty) ? msg : 'Google sign-in failed');
+    } on GoogleAuthException catch (e) {
+      _alert('error', e.message);
+    } catch (e) {
+      debugPrint('$e');
+      _alert('error', 'Unexpected error. Try again later.');
+    } finally {
+      if (mounted) setState(() => _googleLoading = false);
+    }
+  }
+
   Future<void> _handleSubmit() async {
+    if (_loading || _googleLoading) return;
     setState(() => _loading = true);
     try {
       final account = _account.text;
@@ -97,11 +162,7 @@ class _SignInScreenState extends State<SignInScreen> {
         return;
       }
 
-      final data = await Http.postJson(Api.signin, {
-        'account': account
-      }, headers: const {
-        'Content-Type': 'application/json',
-      });
+      final data = await _post(Api.signin, {'account': account});
       if (data == null) throw Exception('sign-in request failed');
 
       final status = data is Map ? data['status'] : null;
@@ -144,8 +205,7 @@ class _SignInScreenState extends State<SignInScreen> {
         builder: (_) => _CodeDialog(sentTo: sentTo),
       );
       if (code == null) return null;
-      final res = await Http.postJson(Api.signinVerify, {'challenge': challenge['challenge'], 'code': code},
-          headers: const {'Content-Type': 'application/json'});
+      final res = await _post(Api.signinVerify, {'challenge': challenge['challenge'], 'code': code});
       if (res is Map && truthy(res['status'])) return res;
       final msg = res is Map ? '${res['message'] ?? 'Wrong code'}' : 'Could not check the code. Try again.';
       _alert('error', msg);
@@ -161,7 +221,7 @@ class _SignInScreenState extends State<SignInScreen> {
     if (token is String && token.isNotEmpty) await Prefs.setItem(PrefKeys.token, token);
     // success -> clear attempts
     await _resetAttempts();
-    await RemoteService.instance.joinRoom();
+    unawaited(RemoteService.instance.joinRoom());
     if (!mounted) return;
     SignInReturn.go(context, widget.params);
   }
@@ -200,6 +260,28 @@ class _SignInScreenState extends State<SignInScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          _GoogleSignInButton(
+                            width: w * 0.8,
+                            loading: _googleLoading,
+                            disabled: _loading || _googleLoading,
+                            onPressed: _handleGoogleSignIn,
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            child: SizedBox(
+                              width: w * 0.8,
+                              child: const Row(
+                                children: [
+                                  Expanded(child: Divider(color: Colors.white38, thickness: 1)),
+                                  Padding(
+                                    padding: EdgeInsets.symmetric(horizontal: 12),
+                                    child: Text('or', style: TextStyle(color: Colors.white70, fontSize: 13)),
+                                  ),
+                                  Expanded(child: Divider(color: Colors.white38, thickness: 1)),
+                                ],
+                              ),
+                            ),
+                          ),
                           UkoFormField(
                             label: 'Account Number',
                             placeholder: 'Account Number',
@@ -215,7 +297,7 @@ class _SignInScreenState extends State<SignInScreen> {
                                 borderRadius: BorderRadius.circular(6),
                                 child: InkWell(
                                   borderRadius: BorderRadius.circular(6),
-                                  onTap: _loading ? null : _handleSubmit,
+                                  onTap: (_loading || _googleLoading) ? null : _handleSubmit,
                                   child: Align(
                                     alignment: Alignment.centerLeft,
                                     child: Padding(
@@ -331,4 +413,104 @@ class _CodeDialogState extends State<_CodeDialog> {
       ],
     );
   }
+}
+
+class _GoogleSignInButton extends StatelessWidget {
+  const _GoogleSignInButton({
+    required this.width,
+    required this.loading,
+    required this.disabled,
+    required this.onPressed,
+  });
+
+  final double width;
+  final bool loading;
+  final bool disabled;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: width,
+      height: 44,
+      child: Material(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: disabled ? null : onPressed,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (loading)
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF1F1F1F)),
+                  )
+                else
+                  CustomPaint(size: const Size(20, 20), painter: _GoogleLogoPainter()),
+                const SizedBox(width: 12),
+                Text(
+                  loading ? 'Signing in with Google...' : 'Sign in with Google',
+                  style: const TextStyle(
+                    color: Color(0xFF1F1F1F),
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _GoogleLogoPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = size.width * 0.42;
+    final stroke = size.width * 0.18;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.butt;
+
+    // Red top-left arc
+    paint.color = const Color(0xFFEA4335);
+    canvas.drawArc(rect, -2.55, 1.85, false, paint);
+
+    // Yellow left arc
+    paint.color = const Color(0xFFFBBC05);
+    canvas.drawArc(rect, 2.35, 1.38, false, paint);
+
+    // Green bottom arc
+    paint.color = const Color(0xFF34A853);
+    canvas.drawArc(rect, 0.72, 1.63, false, paint);
+
+    // Blue right arc
+    paint.color = const Color(0xFF4285F4);
+    canvas.drawArc(rect, -0.1, 0.88, false, paint);
+
+    // Blue horizontal bar
+    final barPaint = Paint()
+      ..color = const Color(0xFF4285F4)
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.butt;
+    canvas.drawLine(
+      Offset(center.dx, center.dy),
+      Offset(center.dx + radius + stroke * 0.45, center.dy),
+      barPaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

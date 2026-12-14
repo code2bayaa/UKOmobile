@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../core/env.dart';
+import '../../core/http.dart';
 import '../../core/theme.dart';
 import '../../routes.dart';
 import '../../services/party.dart';
@@ -56,36 +58,140 @@ class _JoinPartyScreenState extends State<JoinPartyScreen> {
     });
   }
 
-  void _openPlayer(Map<String, dynamic> party) {
+  Future<void> _openPlayer(Map<String, dynamic> party) async {
     final launch = party['launch'] is Map ? Map<String, dynamic>.from(party['launch'] as Map) : <String, dynamic>{};
-    // the web player sends its backdrop as {path, logo}; the phone player takes the path
+    // the web player sends its backdrop as {path, logo}; the phone player takes the path and logo
     final bg = launch['background'];
-    if (bg is Map) launch['background'] = bg['path'];
-    Nav.push(context, Routes.videoSpeed, {...launch, 'party': party['code']});
+    if (bg is Map) {
+      if (bg['logo'] != null && '${bg['logo']}'.isNotEmpty && (launch['logo'] == null || '${launch['logo']}'.isEmpty)) {
+        launch['logo'] = bg['logo'];
+      }
+      launch['background'] = bg['path'];
+    }
+    final urlField = launch['url'];
+    final rawUrlPath = launch['url_path'] ?? (urlField is Map ? urlField['fileName'] : null);
+    final urlPath = rawUrlPath?.toString().trim() ?? '';
+    final hasUrlPath = urlPath.isNotEmpty && urlPath != 'null' && urlPath != 'undefined';
+    final hasUrl = hasUrlPath || launch['dash'] == true || urlField is Map;
+    if (hasUrl) {
+      Nav.push(context, Routes.videoSpeed, {
+        ...launch,
+        if (hasUrlPath) 'url_path': urlPath,
+        'party': party['code'],
+        'partyRole': 'member',
+      });
+      return;
+    }
+    final rawPlayer = launch['player'] is Map ? launch['player'] : party['player'];
+    if (rawPlayer is Map) {
+      final pl = Map<String, dynamic>.from(rawPlayer);
+      final res = await Http.postJson(Api.play, {
+        'token': pl['token'],
+        'id': pl['id'] ?? launch['id'] ?? party['content_id'],
+        'index': pl['index'],
+        'quality': pl['quality'],
+        'stream': pl['stream'] ?? launch['stream'],
+        'size': pl['size'],
+      });
+      if (!mounted) return;
+      Nav.push(context, Routes.videoPlay, {
+        ...launch,
+        'index': pl['index'],
+        'type': pl['type'] ?? launch['type'],
+        'token': pl['token'],
+        'quality': pl['quality'],
+        'size': pl['size'],
+        'stream': pl['stream'] ?? launch['stream'],
+        'player': pl,
+        if (res is Map && res['url'] != null) 'url': res['url'],
+        'party': party['code'],
+        'partyRole': 'member',
+      });
+      return;
+    }
+    if (urlField is String && urlField.isNotEmpty) {
+      Nav.push(context, Routes.videoPlay, {
+        ...launch,
+        'videoUrl': urlField,
+        'party': party['code'],
+        'partyRole': 'member',
+      });
+      return;
+    }
+    Nav.push(context, Routes.videoSpeed, {...launch, 'party': party['code'], 'partyRole': 'member'});
   }
 
   Future<void> _join() async {
     final party = Map<String, dynamic>.from(_info!['party'] as Map);
     final you = _info!['you'] is Map ? _info!['you'] as Map : const {};
-    if (you['member'] == true) return _openPlayer(party);
+    final isHost = you['is_host'] == true || you['role'] == 'host';
+    if (isHost) {
+      showDialog<void>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Watch party'),
+          content: const Text('You started this watch party as host and cannot join again as a member.'),
+          actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('OK'))],
+        ),
+      );
+      return;
+    }
+    final alreadyMember = you['member'] == true && !isHost;
     final fee = (party['fee'] as num?)?.toInt() ?? 0;
-    if (fee > 0) {
+    final total = 200 + fee;
+    String? paidWith;
+    if (!alreadyMember) {
       final ok = await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
-          title: Text('Join for $fee credits?'),
-          content: const Text(
-              "The party fee goes to the host (60%) and UKO (40%). You also pay the title's normal play charge unless you already watched it today."),
+          title: Text('Join for $total credits?'),
+          content: Text(
+            fee > 0
+                ? "200 credits go to UKO, and the $fee credit party fee is split 4:1 (80% host, 20% UKO). You also pay the title's normal play charge unless you already watched it today."
+                : "200 credits go to UKO to join. You also pay the title's normal play charge unless you already watched it today.",
+          ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
-            TextButton(onPressed: () => Navigator.pop(c, true), child: Text('Pay $fee credits')),
+            TextButton(onPressed: () => Navigator.pop(c, true), child: Text('Pay $total credits')),
           ],
         ),
       );
       if (ok != true) return;
+      setState(() => _busy = true);
+      if (Api.payUserCredits.isNotEmpty) {
+        final payRes = await Http.postJson(Api.payUserCredits, {
+          'credit': total,
+          'data': {
+            'receipt': 'party_fee',
+            'party': party['code'],
+            'party_id': party['party_id'],
+            'host_id': party['host_id'],
+            'join_credits': 200,
+            'fee_credits': fee,
+          },
+        });
+        if (!mounted) return;
+        if (payRes is! Map || payRes['status'] != true) {
+          setState(() => _busy = false);
+          showDialog<void>(
+            context: context,
+            builder: (c) => AlertDialog(
+              title: const Text('Watch party'),
+              content: Text('${(payRes is Map ? payRes['message'] : null) ?? 'Not enough credits ($total credits required)'}'),
+              actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('OK'))],
+            ),
+          );
+          return;
+        }
+        final earning = payRes['earning'];
+        if (earning is Map && earning['paid_with'] is String) {
+          paidWith = earning['paid_with'] as String;
+        }
+      }
+    } else {
+      setState(() => _busy = true);
     }
-    setState(() => _busy = true);
-    final res = await PartyApi.post('join', {'code': party['code'], 'fee': fee});
+    final res = await PartyApi.post('join', {'code': party['code'], 'fee': fee, 'role': 'member'});
     if (!mounted) return;
     setState(() => _busy = false);
     if (res['status'] != true) {
@@ -100,9 +206,9 @@ class _JoinPartyScreenState extends State<JoinPartyScreen> {
       return;
     }
     // PRD #27: which credits paid the fee
-    final paidWith = res['paid_with'];
-    if (paidWith is String && paidWith.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Party fee paid with $paidWith')));
+    final finalPaidWith = paidWith ?? (res['paid_with'] is String ? res['paid_with'] as String : null);
+    if (finalPaidWith != null && finalPaidWith.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Party fee paid with $finalPaidWith')));
     }
     _openPlayer(Map<String, dynamic>.from(res['party'] as Map));
   }
@@ -111,11 +217,13 @@ class _JoinPartyScreenState extends State<JoinPartyScreen> {
   Widget build(BuildContext context) {
     final party = _info?['party'] is Map ? _info!['party'] as Map : null;
     final you = _info?['you'] is Map ? _info!['you'] as Map : const {};
+    final isHost = you['is_host'] == true || you['role'] == 'host';
+    final alreadyMember = you['member'] == true && !isHost;
     final members = (party?['members'] as num?)?.toInt() ?? 0;
     final max = (party?['max_members'] as num?)?.toInt() ?? 10;
     final fee = (party?['fee'] as num?)?.toInt() ?? 0;
     final open = party?['open'] == true;
-    final full = members >= max && you['member'] != true;
+    final full = members >= max && !alreadyMember;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -155,13 +263,19 @@ class _JoinPartyScreenState extends State<JoinPartyScreen> {
           const SizedBox(height: 4),
           Text('Hosted by ${party['host']}', style: const TextStyle(color: Colors.white70)),
           Text('$members / $max watching', style: const TextStyle(color: Colors.white70)),
-          Text(fee > 0 ? '$fee credits to join' : 'Free to join', style: const TextStyle(color: UkoColors.yellow)),
+          Text(fee > 0 ? '200 + $fee credits to join' : '200 credits to join', style: const TextStyle(color: UkoColors.yellow)),
           if (!open) const Text('This party has ended.', style: TextStyle(color: Colors.redAccent)),
+          if (isHost)
+            const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Text('You started this watch party as host and cannot join again as a member.',
+                  style: TextStyle(color: Colors.amberAccent, fontSize: 13)),
+            ),
           const SizedBox(height: 14),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: UkoColors.yellow, foregroundColor: Colors.black),
-            onPressed: _busy || !open || full ? null : _join,
-            child: Text(you['member'] == true ? 'Back to the party' : full ? 'Party is full' : 'Join the party'),
+            onPressed: _busy || !open || full || isHost ? null : _join,
+            child: Text(full ? 'Party is full' : 'Join party'),
           ),
         ],
       ],

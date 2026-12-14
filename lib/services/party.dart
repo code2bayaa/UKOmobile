@@ -14,8 +14,9 @@ import 'prefs.dart';
 /// "PRD #11 WATCH PARTY". Media goes peer to peer - the relay only carries offers / answers / ICE, which the
 /// NEWCOMER starts with every member already in the room. The host's player drives play / pause / seek.
 class PartyPeer {
-  PartyPeer({required this.sid, required this.name, required this.role, required this.device, required this.media});
+  PartyPeer({required this.sid, this.uid = 0, required this.name, required this.role, required this.device, required this.media});
   final String sid;
+  final int uid;
   String name;
   String role;
   String device;
@@ -44,27 +45,35 @@ class PartyApi {
   PartyApi._();
   /// The reactions service takes the app token as Bearer (its URLs have no /android segment, so Http adds none).
   static Future<Map<String, dynamic>> post(String route, Map<String, dynamic> body) async {
-    if (Api.reactionsBase.isEmpty) return {'status': false, 'message': 'Reactions are not configured (REACTIONS_API)'};
+    if (Api.reactionsBase.isEmpty) return {'status': false, 'message': 'Watch parties are not configured (REACTIONS_API)'};
     final token = await Prefs.token;
-    if (token == null || token.isEmpty) return {'status': false, 'message': 'Please sign in to use reactions'};
-    final data = await Http.postJson(Api.reactions(route), body, headers: {'Authorization': 'Bearer $token'});
+    if (token == null || token.isEmpty) return {'status': false, 'message': 'Please sign in to use watch parties'};
+    final data = await Http.postJson(
+      Api.reactions(route),
+      body,
+      headers: {...Http.jsonHeaders, 'Authorization': 'Bearer $token'},
+    );
     return data is Map ? Map<String, dynamic>.from(data) : {'status': false, 'message': 'Something went wrong'};
   }
 }
 
 class PartyRoom extends ChangeNotifier {
-  PartyRoom(this.code);
+  PartyRoom(this.code, {this.initialRole});
   final String code;
+  final String? initialRole;
 
   static const reactionsAllowed = ['😂', '😮', '😍', '😢', '😡', '👏', '🔥', '❤️'];
-  static const _driftS = 1.5;
-  static const _hostBeat = Duration(seconds: 10);
+  static const _seekDriftMs = 1500;
+  static const _actionDriftMs = 5000;
+  static const _partialSyncDriftMs = 8000;
+  static const _hostBeat = Duration(minutes: 10);
   static const _iceBatch = Duration(milliseconds: 250);
 
   String status = 'idle'; // idle | connecting | live | ended | error
   String? error;
-  String? role;
+  late String? role = initialRole;
   String? me;
+  int myUid = 0;
   Map<String, dynamic>? party;
   final Map<String, PartyPeer> peers = {};
   final List<PartyMessage> messages = [];
@@ -150,7 +159,10 @@ class PartyRoom extends ChangeNotifier {
   }
 
   Future<void> _takeSeat() async {
-    final seat = await PartyApi.post('token', {'code': code});
+    final seat = await PartyApi.post('token', {
+      'code': code,
+      if (initialRole == 'member') 'role': 'member',
+    });
     if (_disposed) return;
     if (seat['status'] != true) {
       status = 'error';
@@ -159,7 +171,11 @@ class PartyRoom extends ChangeNotifier {
       return;
     }
     _iceServers = (seat['ice'] as List? ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
-    role = '${seat['role']}';
+    role = initialRole == 'member' ? 'member' : ('${seat['role']}' == 'host' ? 'host' : 'member');
+    final ticket = seat['ticket'];
+    if (ticket is Map && ticket['uid'] != null) {
+      myUid = num.tryParse('${ticket['uid']}')?.toInt() ?? 0;
+    }
     party = seat['party'] is Map ? Map<String, dynamic>.from(seat['party'] as Map) : null;
     if (localStream == null) {
       try {
@@ -186,17 +202,24 @@ class PartyRoom extends ChangeNotifier {
 
   Future<void> _onJoined(Map<String, dynamic> d) async {
     me = '${d['you']}';
-    role = '${d['role']}';
+    role = initialRole == 'member' ? 'member' : ('${d['role']}' == 'host' ? 'host' : 'member');
     status = 'live';
+    _lastSeq = 0;
     for (final sid in peers.keys.toList()) {
       _dropPeer(sid); // a reconnect starts the calls over
     }
     for (final raw in (d['peers'] as List? ?? [])) {
       final p = Map<String, dynamic>.from(raw as Map);
-      await _addPeer(p);
-      unawaited(_offerTo('${p['sid']}'));
+      final peer = await _addPeer(p);
+      // Offer to every peer in the room (including own TV so it receives our camera)
+      unawaited(_offerTo(peer.sid));
     }
-    if (!isHost) _socket?.emit('party-sync-request');
+    if (!isHost) {
+      if (d['sync'] is Map) {
+        unawaited(_applySync(Map<String, dynamic>.from(d['sync'] as Map)));
+      }
+      _socket?.emit('party-sync-request');
+    }
     if (localStream != null) _socket?.emit('party-media', {'camera': camera, 'mic': mic});
     _attachHostListeners();
     _changed();
@@ -210,9 +233,16 @@ class PartyRoom extends ChangeNotifier {
   Future<PartyPeer> _addPeer(Map<String, dynamic> p) async {
     final sid = '${p['sid']}';
     final existing = peers[sid];
-    if (existing != null) return existing;
+    if (existing != null) {
+      existing.name = '${p['name'] ?? existing.name}';
+      existing.role = '${p['role'] ?? existing.role}';
+      existing.device = '${p['device'] ?? existing.device}';
+      existing.media = p['media'] != false;
+      return existing;
+    }
     final peer = PartyPeer(
       sid: sid,
+      uid: num.tryParse('${p['uid']}')?.toInt() ?? 0,
       name: '${p['name'] ?? 'UKO viewer'}',
       role: '${p['role'] ?? 'guest'}',
       device: '${p['device'] ?? 'web'}',
@@ -341,65 +371,144 @@ class PartyRoom extends ChangeNotifier {
     }
     _playerSubs.clear();
     _beat?.cancel();
+    _seekDebounce?.cancel();
     final p = _player;
     if (p == null || status != 'live') return;
     if (!isHost) return _attachGuestLock(p);
-    _playerSubs.add(p.stream.playing.listen((playing) => _sendState(playing ? 'play' : 'pause')));
+    _playerSubs.add(p.stream.playing.listen((playing) => _sendState(playing ? 'play' : 'pause', playing: playing)));
+    _playerSubs.add(p.stream.rate.listen((_) => _sendState('rate')));
     // a seek shows up as a position jump the clock can't explain
     Duration last = p.state.position;
     DateTime lastAt = DateTime.now();
     _playerSubs.add(p.stream.position.listen((pos) {
       final now = DateTime.now();
-      final expected = last + (p.state.playing ? now.difference(lastAt) : Duration.zero);
-      if ((pos - expected).inMilliseconds.abs() > 2000) _sendState('seek');
+      final elapsedMs = p.state.playing ? (now.difference(lastAt).inMilliseconds * p.state.rate).round() : 0;
+      final expected = last + Duration(milliseconds: elapsedMs);
+      if ((pos - expected).inMilliseconds.abs() > 2500) _scheduleSeek(pos);
       last = pos;
       lastAt = now;
     }));
+    _sendState('state');
     _beat = Timer.periodic(_hostBeat, (_) => _sendState('state'));
   }
 
-  /// Only the host plays, pauses, seeks or stops. The speed screen hides a guest's controls ([isHost]); any
-  /// play, pause or seek a guest still makes is put straight back to the host's last state.
+  /// Members: transport controls are removed on the player screen; sync ONCE when media duration is ready,
+  /// then let playback + audio run smoothly (only adjusting on explicit host play/pause/seek or the 10-min beat).
   void _attachGuestLock(Player p) {
-    _playerSubs.add(p.stream.playing.listen((playing) {
-      final h = _hostNow();
-      if (h == null || h.playing == playing) return;
-      h.playing ? p.play() : p.pause();
+    _playerSubs.add(p.stream.duration.listen((d) {
+      if (d <= Duration.zero || _initialSynced) return;
+      _syncGuestPlayer(p, action: 'state');
     }));
-    _playerSubs.add(p.stream.position.listen((pos) {
-      final h = _hostNow();
-      if (h != null && (pos - h.position).inMilliseconds.abs() > _driftS * 1000 * 2) p.seek(h.position);
-    }));
+    if (p.state.duration > Duration.zero && !_initialSynced) {
+      _syncGuestPlayer(p, action: 'state');
+    }
   }
 
-  ({Duration position, bool playing, DateTime at})? _hostState;
-  ({Duration position, bool playing})? _hostNow() {
+  ({Duration position, Duration duration, bool playing, double rate, DateTime at})? _hostState;
+  int _lastSeq = 0;
+  bool _initialSynced = false;
+  Timer? _seekDebounce;
+  String _lastEmitAction = '';
+  DateTime _lastEmitAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _lastEmitPosMs = -1;
+
+  bool? get hostPlaying => _hostState?.playing;
+  Duration get hostDuration => _hostState?.duration ?? Duration.zero;
+  Duration? get hostPositionNow => _hostNow()?.position;
+
+  ({Duration position, Duration duration, bool playing, double rate})? _hostNow() {
     final s = _hostState;
     if (s == null) return null;
-    return (position: s.playing ? s.position + DateTime.now().difference(s.at) : s.position, playing: s.playing);
+    final elapsedMs = s.playing ? (DateTime.now().difference(s.at).inMilliseconds * s.rate).round() : 0;
+    var pos = s.position + Duration(milliseconds: elapsedMs < 0 ? 0 : elapsedMs);
+    if (s.duration > Duration.zero && pos > s.duration) pos = s.duration;
+    return (position: pos, duration: s.duration, playing: s.playing, rate: s.rate);
   }
 
-  void _sendState(String action) {
+  Future<void> _syncGuestPlayer(Player p, {String action = 'state'}) async {
+    if (isHost) return;
+    final h = _hostNow();
+    if (h == null) return;
+    if (p.state.duration <= Duration.zero) return;
+    final firstSync = !_initialSynced;
+    _initialSynced = true;
+    if ((p.state.rate - h.rate).abs() > 0.01) {
+      await p.setRate(h.rate);
+    }
+    final diffMs = (p.state.position - h.position).inMilliseconds.abs();
+    if (firstSync) {
+      if (diffMs > 750) await p.seek(h.position);
+    } else if (action == 'seek') {
+      if (diffMs > _seekDriftMs) await p.seek(h.position);
+    } else if (action == 'play' || action == 'pause') {
+      if (diffMs > _actionDriftMs) await p.seek(h.position);
+    } else {
+      if (diffMs > _partialSyncDriftMs) await p.seek(h.position);
+    }
+    if (h.playing && !p.state.playing) await p.play();
+    if (!h.playing && p.state.playing) await p.pause();
+  }
+
+  void _scheduleSeek([Duration? position]) {
+    if (!isHost) return;
+    _seekDebounce?.cancel();
+    _seekDebounce = Timer(const Duration(milliseconds: 200), () {
+      _seekDebounce = null;
+      _sendState('seek', position: position);
+    });
+  }
+
+  void syncNow([String action = 'seek', Duration? position, bool? playing]) {
+    if (action == 'seek') {
+      _scheduleSeek(position);
+    } else {
+      _sendState(action, position: position, playing: playing);
+    }
+  }
+
+  void _sendState(String action, {Duration? position, bool? playing}) {
     final p = _player;
     if (p == null || !isHost) return;
+    final pos = position ?? p.state.position;
+    final now = DateTime.now();
+    if (action != 'state' &&
+        _lastEmitAction == action &&
+        now.difference(_lastEmitAt).inMilliseconds < 150 &&
+        (pos.inMilliseconds - _lastEmitPosMs).abs() < 500) {
+      return;
+    }
+    _lastEmitAction = action;
+    _lastEmitAt = now;
+    _lastEmitPosMs = pos.inMilliseconds;
+    final dur = p.state.duration;
+    final rate = p.state.rate >= 0.25 && p.state.rate <= 4.0 ? p.state.rate : 1.0;
     _socket?.emit('party-sync', {
       'action': action,
-      'position': p.state.position.inMilliseconds / 1000.0,
-      'playing': p.state.playing,
+      'position': pos.inMilliseconds / 1000.0,
+      'duration': dur > Duration.zero ? dur.inMilliseconds / 1000.0 : 0.0,
+      'playing': playing ?? p.state.playing,
+      'rate': rate,
     });
   }
 
   Future<void> _applySync(Map<String, dynamic> s) async {
+    if (isHost) return;
+    final seq = (s['seq'] as num?)?.toInt() ?? 0;
+    if (seq > 0 && seq < _lastSeq) return;
+    if (seq > 0) _lastSeq = seq;
+    final rawPos = ((s['position'] as num?) ?? 0).toDouble();
+    final target = Duration(milliseconds: (rawPos < 0 ? 0 : rawPos * 1000).round());
+    final rawDur = ((s['duration'] as num?) ?? 0).toDouble();
+    final duration = rawDur > 0
+        ? Duration(milliseconds: (rawDur * 1000).round())
+        : (_hostState?.duration ?? Duration.zero);
+    final rawRate = (s['rate'] as num?)?.toDouble();
+    final rate = rawRate != null && rawRate >= 0.25 && rawRate <= 4.0 ? rawRate : (_hostState?.rate ?? 1.0);
+    _hostState = (position: target, duration: duration, playing: s['playing'] == true, rate: rate, at: DateTime.now());
+    _changed();
     final p = _player;
-    if (p == null || isHost) return;
-    final target = Duration(milliseconds: ((s['position'] as num? ?? 0) * 1000).round());
-    _hostState = (position: target, playing: s['playing'] == true, at: DateTime.now());
-    if ((p.state.position - target).inMilliseconds.abs() > _driftS * 1000 || s['action'] == 'seek') {
-      await p.seek(target);
-    }
-    final playing = s['playing'] == true;
-    if (playing && !p.state.playing) await p.play();
-    if (!playing && p.state.playing) await p.pause();
+    if (p == null) return;
+    await _syncGuestPlayer(p, action: '${s['action'] ?? 'state'}');
   }
 
   // ---- controls
@@ -449,6 +558,7 @@ class PartyRoom extends ChangeNotifier {
       s.cancel();
     }
     _beat?.cancel();
+    _seekDebounce?.cancel();
     for (final t in _iceTimers.values) {
       t.cancel();
     }

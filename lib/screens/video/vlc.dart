@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 
+import '../../core/entry.dart';
 import '../../core/env.dart';
 import '../../core/http.dart';
 import '../../core/theme.dart';
@@ -259,6 +260,81 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
   dynamic get _season => p['season'];
   dynamic get _episode => p['episode'];
   dynamic get _anime => p['anime'];
+  dynamic get _background => p['background'];
+  dynamic get _date => p['date'];
+  dynamic get _year => p['year'];
+  dynamic get _imdbId => p['imdbId'];
+
+  Future<void> _moreQuality() async {
+    if (_openingMoreQuality) return;
+    _openingMoreQuality = true;
+    final resumeMs = _currentTime;
+    final isClientStream = !truthy(p['speed']) && !truthy(p['eden']) && truthy(p['token']) && _index != null;
+    try {
+      await _guard(() => _controller.pause());
+      if (mounted) setState(() => _paused = true);
+
+      if (isClientStream) {
+        await _guard(() => _controller.stop());
+        ActivePlayerRegistry.instance.unregister(_activePlayerToken);
+        _activePlayerToken = ActivePlayerRegistry.instance.register(
+          ActivePlayerHandle(stopAndClose: _stopAndClose),
+        );
+        await ActivePlayerRegistry.instance.destroyClientStream(_id, _index);
+      }
+
+      if (!mounted) return;
+      final resolvedYear = (_year != null && '$_year'.isNotEmpty && '$_year' != 'null')
+          ? '$_year'
+          : (_date != null && '$_date'.length >= 4 ? '$_date'.substring(0, 4) : null);
+      await Nav.push(context, Routes.videoStream, {
+        'stream': truthy(_season) ? 'episode' : 'movie',
+        'id': _id,
+        'serieID': _serieID,
+        'season': _season,
+        'episode': _episode,
+        'name': _serieName,
+        'background': _background,
+        'date': _date,
+        'year': resolvedYear,
+        'imdbId': _imdbId,
+        'anime': _anime,
+        'fromMoreQuality': true,
+      });
+
+      if (isClientStream && mounted && !_resourcesCleaned) {
+        ActivePlayerRegistry.instance.unregister(_activePlayerToken);
+        _activePlayerToken = ActivePlayerRegistry.instance.register(
+          ActivePlayerHandle(
+            stopAndClose: _stopAndClose,
+            id: _id,
+            index: _index,
+          ),
+        );
+        final streamMode = truthy(_season) || truthy(_serieID) ? 'tv' : 'movie';
+        if (mounted) {
+          setState(() {
+            _isLoadingVideo = true;
+            _paused = false;
+            _pendingResumeMs = resumeMs > 500 ? resumeMs : null;
+          });
+        }
+        await Http.postJson(Api.play, {
+          'token': p['token'],
+          'id': _id,
+          'index': _index,
+          'quality': p['quality'],
+          'stream': p['stream'] ?? streamMode,
+          'size': p['size'],
+        }).catchError((_) => null);
+        if (mounted && !_resourcesCleaned) {
+          await _guard(() => _controller.setMediaFromNetwork(_videoSource, hwAcc: HwAcc.full, autoPlay: true));
+        }
+      }
+    } finally {
+      _openingMoreQuality = false;
+    }
+  }
 
   /// `tv` state: [{season_number, episodes}]
   List<Map<String, dynamic>> _tv = [];
@@ -274,25 +350,51 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
   int _views = 1000;
   bool _mute = false;
   bool _isLoadingVideo = true;
+  bool _hasUpdatedPlayer = false;
   List<String> _subFiles = [];
   String? _subtitleUri;
 
   late final VlcPlayerController _controller;
-  bool _subtitleAttached = false;
+  Object? _activePlayerToken;
+  ModalRoute<dynamic>? _route;
+  bool _resourcesCleaned = false;
+  bool _controllerDisposed = false;
+  bool _openingMoreQuality = false;
   int? _subtitleSpuId;
+  int? _pendingResumeMs;
+  bool _subtitleAttached = false;
 
+  // String get _videoSource {
+  //   // `${HOST_PLAY}/${id}/${index}/${serie_name.replace(/\s+/, '.').trim()}`
+  //   // (no /g flag: only the first whitespace run is replaced).
+  //   final name = js(_serieName).replaceFirst(RegExp(r'\s+'), '.').trim();
+  //   return '${Api.hostPlay}/${js(_id)}/${js(_index)}/$name';
+  // }
   String get _videoSource {
-    // `${HOST_PLAY}/${id}/${index}/${serie_name.replace(/\s+/, '.').trim()}`
-    // (no /g flag: only the first whitespace run is replaced).
-    final name = js(_serieName).replaceFirst(RegExp(r'\s+'), '.').trim();
-    return '${Api.hostPlay}/${js(_id)}/${js(_index)}/$name';
+    final rawName = p['serie_name'] ?? p['many'] ?? p['name'] ?? p['title'] ?? '';
+    final name = js(rawName).replaceAll(RegExp(r'\s+'), '.').trim();
+    final season = js(_season);
+    final episode = js(_episode);
+    debugPrint('${Api.hostPlay}/${js(_id)}/${js(_index)}/$name/$season/$episode');
+    if (truthy(_season) || truthy(_episode)) {
+      return withMediaAccessKey('${Api.hostPlay}/${js(_id)}/${js(_index)}/$name/$season/$episode');
+    }
+    debugPrint('${Api.hostPlay}/${js(_id)}/${js(_index)}/$name');
+    return withMediaAccessKey('${Api.hostPlay}/${js(_id)}/${js(_index)}/$name');
+    
   }
-
   String get _subtitleUrl => '${Api.hostSub}/${js(_id)}';
 
   @override
   void initState() {
     super.initState();
+    _activePlayerToken = ActivePlayerRegistry.instance.register(
+      ActivePlayerHandle(
+        stopAndClose: _stopAndClose,
+        id: _id,
+        index: _index,
+      ),
+    );
     SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
     _controller = VlcPlayerController.network(
       _videoSource,
@@ -300,7 +402,7 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
       autoPlay: true,
       options: VlcPlayerOptions(
         http: VlcHttpOptions([VlcHttpOptions.httpReconnect(true)]),
-        advanced: VlcAdvancedOptions([VlcAdvancedOptions.networkCaching(3000)]),
+        advanced: VlcAdvancedOptions([VlcAdvancedOptions.networkCaching(5000)]),
         subtitle: VlcSubtitleOptions([
           VlcSubtitleOptions.boldStyle(true),
           VlcSubtitleOptions.color(VlcSubtitleColor.white),
@@ -315,9 +417,35 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
   }
 
   @override
-  void dispose() {
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route ??= ModalRoute.of(context);
+  }
+
+  void _cleanupPlayerResources() {
+    if (_resourcesCleaned) return;
+    _resourcesCleaned = true;
+    ActivePlayerRegistry.instance.destroyOnDispose(_activePlayerToken);
+    _activePlayerToken = null;
     _controller.removeListener(_onPlayer);
-    _controller.stop().catchError((_) {}).whenComplete(() => _controller.dispose());
+    unawaited(_controller.stop().catchError((_) {}));
+  }
+
+  void _stopAndClose() {
+    _cleanupPlayerResources();
+    final route = _route;
+    if (route != null && route.isActive && route.navigator != null) {
+      route.navigator!.removeRoute(route);
+    }
+  }
+
+  @override
+  void dispose() {
+    _cleanupPlayerResources();
+    if (!_controllerDisposed) {
+      _controllerDisposed = true;
+      unawaited(_controller.stop().catchError((_) {}).whenComplete(() => _controller.dispose()));
+    }
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     super.dispose();
   }
@@ -329,6 +457,14 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
     // onLoad / onPlaying -> hide the spinner, remember the duration.
     if (_isLoadingVideo && (v.isPlaying || v.duration > Duration.zero)) {
       _isLoadingVideo = false;
+      final resumeMs = _pendingResumeMs;
+      if (resumeMs != null) {
+        _pendingResumeMs = null;
+        if (resumeMs > 500) {
+          unawaited(_guard(() => _controller.seekTo(Duration(milliseconds: resumeMs))));
+        }
+      }
+      _updatePlayer();
       changed = true;
     }
     final d = v.duration.inMilliseconds;
@@ -350,6 +486,36 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
     if (changed) setState(() {});
   }
 
+  Future<void> _updatePlayer() async {
+    if (_hasUpdatedPlayer) return;
+    _hasUpdatedPlayer = true;
+
+    final isTv = truthy(_season) || truthy(_serieID) || p['stream'] == 'tv' || p['stream'] == 'episode';
+    final streamMode = isTv ? 'tv' : 'movie';
+    final playerData = {
+      'index': _index,
+      'type': _type,
+      'id': _id,
+      'token': p['token'],
+      'quality': p['quality'],
+      'size': p['size'],
+      'stream': p['stream'] ?? streamMode,
+      'mode': p['mode'] ?? streamMode,
+    };
+
+    final url = Api.updatePlayer;
+    if (url.isEmpty) return;
+
+    try {
+      await Http.postJson(url, {
+        'id': _id,
+        'player': playerData,
+      });
+    } catch (e) {
+      debugPrint('updatePlayer error: $e');
+    }
+  }
+
   Future<void> _guard(Future<void> Function() op) async {
     if (!_controller.value.isInitialized) return;
     try {
@@ -362,26 +528,84 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
   // ---- data ---------------------------------------------------------------
 
   Future<void> _insertViews() async {
+    final isTv = truthy(_season) || truthy(_episode) || truthy(_serieID);
     final res = await Http.postJson(Api.insertViews, {
       'movies_id': _id,
       'email': await Prefs.user,
       'platform': 'mobile',
       'wireframe': 'vlc',
+      'type': {
+        'name': _serieName,
+        'season': _season,
+        'episode': _episode,
+        'id': _id,
+        'serieID': _serieID,
+        'anime': _anime,
+        'background': _background,
+        'mode': isTv ? 'tv' : 'movie',
+      },
     });
     if (!mounted || res is! Map) return;
     if (truthy(res['status'])) setState(() => _views = _views + toNum(res['count']).toInt());
   }
 
+  static List<String> _extractSubtitleNames(dynamic filesList) {
+    if (filesList is! List) return const [];
+    final List<String> result = [];
+    for (final item in filesList) {
+      if (item is Map) {
+        final names = item['names'];
+        if (names is List) {
+          for (final n in names) {
+            if (n != null) result.add('$n');
+          }
+        }
+      } else if (item != null) {
+        final s = '$item';
+        if (s.isNotEmpty) result.add(s);
+      }
+    }
+    return result;
+  }
+
+  String _buildSubUri(String file) {
+    if (file.startsWith('http://') || file.startsWith('https://')) {
+      return withMediaAccessKey(file);
+    }
+    if (file.startsWith('movie/') || file.startsWith('tv/')) {
+      return withMediaAccessKey('${Api.hostSub}/$file');
+    }
+    return withMediaAccessKey('$_subtitleUrl/$file');
+  }
+
   Future<void> _getSubtitles() async {
-    final res = await Http.postJson(Api.speedSubtitlesFiles, {'id': _id, 'index': _index});
-    if (!mounted || res is! Map) return;
-    if (truthy(res['status']) && res['files'] is List) {
-      setState(() => _subFiles = [for (final f in res['files'] as List) '$f']);
+    try {
+      if (Api.speedSubtitlesStoredFiles.isNotEmpty) {
+        final cached = await Http.postJson(Api.speedSubtitlesStoredFiles, {
+          'id': _id,
+          'type': truthy(_season) || truthy(_episode) ? 'tv' : 'movie',
+        });
+        if (cached is Map && truthy(cached['status']) && cached['files'] is List) {
+          if (!mounted) return;
+          setState(() => _subFiles = _extractSubtitleNames(cached['files']));
+          return;
+        }
+      }
+      if (!mounted) return;
+      setState(() => _subFiles = []);
+    } catch (e) {
+      debugPrint('Error fetching subtitles: $e');
     }
   }
 
   Future<void> _processPayment() async {
-    final (result, paidWith) = await processPlayerPayment(id: _id, type: _type);
+    final (result, paidWith) = await processPlayerPayment(
+      id: _id,
+      type: _type,
+      serieID: _serieID,
+      season: _season,
+      episode: _episode,
+    );
     if (!mounted) return;
     switch (result) {
       case PlayerPayment.paidWithCredits:
@@ -514,7 +738,7 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
 
   /// setSubtitle(uri): `${HOST_SUB}/${id}/${file}` loaded into the player.
   Future<void> _setSubtitle(String file) async {
-    final uri = '$_subtitleUrl/$file';
+    final uri = _buildSubUri(file);
     setState(() => _subtitleUri = uri);
     _subtitleAttached = false;
     if (_caption) await _attachSubtitle(uri);
@@ -593,27 +817,63 @@ class _VlcPlayerScreenState extends State<VlcPlayerScreen> {
           Text('$_views ', style: const TextStyle(color: Colors.white)),
           const Icon(Icons.remove_red_eye_outlined, color: Colors.white),
         ]),
+        SizedBox(
+          width: w * 0.4,
+          child: InkWell(
+            onTap: _moreQuality,
+            child: const Text('More Quality',
+                style: TextStyle(color: Colors.white, decoration: TextDecoration.underline, decorationColor: Colors.white)),
+          ),
+        ),
         if (_subFiles.isNotEmpty)
-          SizedBox(
-            height: 44,
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 130),
             child: ListView(
-              scrollDirection: Axis.horizontal,
+              shrinkWrap: true,
+              physics: const ClampingScrollPhysics(),
               children: [
                 for (final sub in _subFiles)
                   GestureDetector(
                     onTap: () => _setSubtitle(sub),
                     child: Container(
-                      width: 90,
-                      constraints: const BoxConstraints(minHeight: 40),
-                      margin: EdgeInsets.all(w * 0.01),
-                      color: const Color.fromRGBO(255, 255, 255, 0.6),
-                      alignment: Alignment.center,
-                      child: Text(sub.split('.').first,
-                          textAlign: TextAlign.center, style: const TextStyle(color: Colors.black)),
+                      width: double.infinity,
+                      constraints: const BoxConstraints(minHeight: 38),
+                      margin: const EdgeInsets.symmetric(vertical: 2),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: (_subtitleUri != null && _subtitleUri!.contains(sub))
+                            ? const Color.fromRGBO(255, 216, 0, 0.85)
+                            : const Color.fromRGBO(255, 255, 255, 0.6),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              sub.split('/').last.split('.').first,
+                              textAlign: TextAlign.left,
+                              style: TextStyle(
+                                color: Colors.black,
+                                fontWeight: (_subtitleUri != null && _subtitleUri!.contains(sub))
+                                    ? FontWeight.bold
+                                    : FontWeight.normal,
+                              ),
+                            ),
+                          ),
+                          if (_subtitleUri != null && _subtitleUri!.contains(sub))
+                            const Icon(Icons.check, size: 16, color: Colors.black),
+                        ],
+                      ),
                     ),
                   ),
               ],
             ),
+          )
+        else
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 4),
+            child: Text('No subtitles', style: TextStyle(color: Colors.white70, fontSize: 13)),
           ),
         SizedBox(height: w * 0.02),
         SizedBox(

@@ -145,6 +145,7 @@ class _EdenMovieScreenState extends State<EdenMovieScreen> {
       'anime': isAnime(m),
       'date': m['release_date'],
       'year': release.length >= 4 ? release.substring(0, 4) : release,
+      'url_path': url['fileName'],
       if (reaction) 'startParty': true,
     });
   }
@@ -253,7 +254,7 @@ class _EdenMovieScreenState extends State<EdenMovieScreen> {
                   if (_layouts && _hasUrl)
                     SizedBox(
                       width: btnW,
-                      child: PillButton(label: ' start a reaction', icon: Icons.groups, onTap: () => _openPlay(reaction: true)),
+                      child: PillButton(label: ' start a watch party', icon: Icons.groups, onTap: () => _openPlay(reaction: true)),
                     ),
                 ],
               ),

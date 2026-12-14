@@ -4,13 +4,16 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../services/prefs.dart';
+import 'entry.dart';
 
 /// Thin `fetch` replacement. The RN code never checks `response.ok`, it just
 /// calls `.json()`; these helpers do the same but return `null` instead of
 /// throwing on network / JSON errors so ports stay simple.
 class Http {
   Http._();
-  static final http.Client _client = http.Client();
+  static final EntryClient _client = EntryClient();
+  static http.Client get client => _client;
+  static Future<bool> checkEntryHealth() => _client.checkHealth();
 
   static const jsonHeaders = {
     'Content-Type': 'application/json',
@@ -34,9 +37,10 @@ class Http {
       return null;
     }
     try {
+      final mergedHeaders = {...jsonHeaders, ...?headers};
       final res = await _client.post(
         Uri.parse(url),
-        headers: await _headersFor(url, headers ?? jsonHeaders),
+        headers: await _headersFor(url, mergedHeaders),
         body: body is String ? body : jsonEncode(body),
       );
       return await _keep(url, _decode(res, url));
@@ -50,8 +54,9 @@ class Http {
   static Future<http.Response?> post(String url, Object? body, {Map<String, String>? headers}) async {
     if (url.isEmpty) return null;
     try {
+      final mergedHeaders = {...jsonHeaders, ...?headers};
       return await _client.post(Uri.parse(url),
-          headers: await _headersFor(url, headers ?? jsonHeaders), body: body is String ? body : jsonEncode(body));
+          headers: await _headersFor(url, mergedHeaders), body: body is String ? body : jsonEncode(body));
     } catch (e) {
       debugPrint('POST $url failed: $e');
       return null;
@@ -71,7 +76,11 @@ class Http {
 
   /// The account routes (…/android and the TV link) run on the app token from sign-in, sent as
   /// Bearer - the server ignores any email in the body for them.
-  static bool _needsToken(String url) => url.contains('/android') || url.contains('/user/tv/');
+  static bool _needsToken(String url) =>
+      url.contains('/android') ||
+      url.contains('/user/tv/') ||
+      url.contains('/recent') ||
+      url.contains('/neighbors');
 
   /// Which app signed in / out (users.verification.apps); the body's "mobile" does not say.
   static Map<String, String> get _platform => kIsWeb

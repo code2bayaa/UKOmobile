@@ -18,7 +18,9 @@ class CategoryCard extends StatelessWidget {
     'hindi': 'assets/images/bollywood.jpg',
     'hindu': 'assets/images/bollywood.jpg',
     'china': 'assets/images/china.jpg',
+    'chinese': 'assets/images/china.jpg',
     'korean': 'assets/images/korea.jpg',
+    'korea': 'assets/images/korea.jpg',
     'netflix': 'assets/images/netflix.png',
     'disney': 'assets/images/disney.jpg',
     'eden': 'assets/images/eden.jpg', // web .eden-nav (assets/home.png)
@@ -27,9 +29,11 @@ class CategoryCard extends StatelessWidget {
   static const _overlays = {
     'anime': Color.fromRGBO(209, 0, 0, 0.5),
     'korean': Color.fromRGBO(0, 178, 169, 0.5),
+    'korea': Color.fromRGBO(0, 178, 169, 0.5),
     'hindi': Color.fromRGBO(50, 255, 106, 0.5),
     'hindu': Color.fromRGBO(50, 255, 106, 0.5),
     'china': Color.fromRGBO(255, 195, 0, 0.5),
+    'chinese': Color.fromRGBO(255, 195, 0, 0.5),
     'netflix': Color.fromRGBO(229, 9, 20, 0.5),
     'disney': Color.fromRGBO(0, 82, 204, 0.5),
     'eden': Color.fromRGBO(0, 0, 0, 0.35),

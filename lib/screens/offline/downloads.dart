@@ -138,6 +138,7 @@ class _OfflineDownloadsScreenState extends State<OfflineDownloadsScreen> {
                               'video': item['video'],
                               'subtitle': item['subtitle'],
                               'image': item['image'],
+                              'logo': item['logo'] ?? (data['logo'] is String ? data['logo'] : null),
                               'name': data['title'] ?? title,
                             }),
                             icon: const Icon(Icons.play_arrow, size: 20),
@@ -187,8 +188,14 @@ class _OfflineDownloadsScreenState extends State<OfflineDownloadsScreen> {
     return Scaffold(
       backgroundColor: UkoColors.background,
       appBar: AppBar(
-        title: const Text('Downloads'),
+        title: const Text('Offline Downloads'),
         actions: [
+          if (!Navigator.of(context).canPop())
+            IconButton(
+              tooltip: 'Shorts',
+              onPressed: () => Nav.resetTo(context, Routes.home),
+              icon: const Icon(Icons.home_outlined, color: UkoColors.yellow),
+            ),
           //PRD #10: get a video from a nearby phone, and the seller's balance
           IconButton(
             tooltip: 'Buy from a phone',
@@ -198,26 +205,54 @@ class _OfflineDownloadsScreenState extends State<OfflineDownloadsScreen> {
             },
             icon: const Icon(Icons.qr_code_scanner, color: UkoColors.yellow),
           ),
-          IconButton(
-            tooltip: 'My sales',
-            onPressed: () => Nav.push(context, Routes.offlineSales),
-            icon: const Icon(Icons.account_balance_wallet_outlined, color: UkoColors.yellow),
-          ),
+
         ],
       ),
       body: SafeArea(
-        child: _loading
-            ? const Center(child: CircularProgressIndicator())
-            : _movies.isEmpty
-                ? _empty()
-                : RefreshIndicator(
-                    onRefresh: _loadVideos,
-                    child: ListView.builder(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      itemCount: _movies.length,
-                      itemBuilder: (context, i) => _renderDownload(_movies[i]),
+        child: Column(
+          children: [
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: UkoColors.card,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: UkoColors.border),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.info_outline, size: 18, color: UkoColors.yellow),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      '(to withdraw sales open a business acccount in Eden)',
+                      style: TextStyle(
+                        color: UkoColors.yellow,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _movies.isEmpty
+                      ? _empty()
+                      : RefreshIndicator(
+                          onRefresh: _loadVideos,
+                          child: ListView.builder(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            itemCount: _movies.length,
+                            itemBuilder: (context, i) => _renderDownload(_movies[i]),
+                          ),
+                        ),
+            ),
+          ],
+        ),
       ),
     );
   }

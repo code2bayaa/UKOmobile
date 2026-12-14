@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:uko_mobile/screens/offline/file_system.dart';
+import 'package:uko_mobile/screens/offline/media_crypto.dart';
 
 class _FakePaths extends PathProviderPlatform with MockPlatformInterfaceMixin {
   _FakePaths(this.dir);
@@ -65,7 +66,8 @@ void main() {
     final seen = <int>[];
     final path = await OfflineStore.downloadFile('video', '$base/video', 'm1', format: 'mp4', onProgress: seen.add);
     expect(path, isNotNull);
-    expect(await File(path!).length(), video.length);
+    expect(await MediaCrypto.isEncrypted(path!), isTrue);
+    expect(await File(path).length(), video.length + MediaCrypto.headerSize);
     expect(seen.last, 100);
     expect(await leftovers(), isNot(contains('m1.mp4.part')));
   });

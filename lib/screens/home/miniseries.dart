@@ -9,6 +9,7 @@ import '../../core/env.dart';
 import '../../core/http.dart';
 import '../../core/theme.dart';
 import '../../core/util.dart';
+import '../../services/region.dart';
 import '../../widgets/common.dart';
 import 'trailer_swiper.dart';
 
@@ -41,7 +42,8 @@ class _MiniSeriesFeedState extends State<MiniSeriesFeed> {
 
   Future<List<Map<String, dynamic>>> _page(_Stream s) async {
     if (s.done) return const [];
-    final res = await Http.postJson(Api.videos, {'page': s.page + 1, 'type': s.type, 'mode': 'mini_series'});
+    final region = await viewerRegionCode();
+    final res = await Http.postJson(Api.videos, {'page': s.page + 1, 'type': s.type, 'mode': 'mini_series', 'region': region});
     if (res is! Map || res['data'] is! List) throw StateError('mini series ${s.type} failed');
     s.page++;
     s.totalPages = (res['total_pages'] is num) ? (res['total_pages'] as num).toInt() : 1;
@@ -83,7 +85,7 @@ class _MiniSeriesFeedState extends State<MiniSeriesFeed> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(_failed ? 'Mini series could not load.' : 'No mini series yet.',
+            Text(_failed ? 'Shorts could not load.' : 'No shorts yet.',
                 style: const TextStyle(color: UkoColors.divider)),
             if (_failed) TextButton(onPressed: _more, child: const Text('Try again')),
           ],

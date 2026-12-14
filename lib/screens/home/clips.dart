@@ -496,13 +496,15 @@ class _ClipsState extends State<Clips> {
         }
       }
       if (!_alive(g)) return collection; // aborted: don't cache a partial set
-      Gql.mutate(_insertVideoMutation, {
-        'meta_data': {'type': stream},
-        'data': {'videos': collection},
-      }).then((res) {
+      if (collection.isNotEmpty) {
+        Gql.mutate(_insertVideoMutation, {
+          'meta_data': {'type': stream},
+          'data': {'videos': collection},
+        }).then((res) {
         final r = res?['addCollectionVideo'];
         if (r is Map && r['success'] != true) debugPrint('Failed to insert trailer into MySQL: ${r['error']}');
-      });
+        });
+      }
       return collection;
     }
 
@@ -519,10 +521,11 @@ class _ClipsState extends State<Clips> {
     dynamic collectionTrailerData;
     final cv = fetched?['collectionVideo'];
     if (cv is Map) {
-      if (cv['error'] == 'no records found') {
+      final list = asMapList(stripTypename(cv['data']));
+      if (cv['error'] == 'no records found' || list.isEmpty) {
         collectionTrailerData = await fetchFresh();
       } else {
-        collectionTrailerData = stripTypename(cv['data']);
+        collectionTrailerData = list;
       }
     } else {
       collectionTrailerData = await fetchFresh();
@@ -533,7 +536,8 @@ class _ClipsState extends State<Clips> {
       for (final v in asMapList(collection['data'])) {
         if (!_alive(g)) return;
         final key = '${v['key']}';
-        if (await _checkUrl('https://img.youtube.com/vi/$key/maxresdefault.jpg')) {
+        if (await _checkUrl('https://img.youtube.com/vi/$key/maxresdefault.jpg') ||
+            await _checkUrl('https://img.youtube.com/vi/$key/hqdefault.jpg')) {
           final movieInfo = await _oneRing(collection['id']);
           additions.add({'key': key, 'name': v['name'], 'movieInfo': movieInfo, 'id': collection['id'], 'stream': widget.stream});
           break; // only need the first valid for non-many

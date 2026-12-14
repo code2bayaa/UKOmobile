@@ -22,17 +22,22 @@
 # (--dart-define-from-file) that is deleted afterwards.
 [CmdletBinding(PositionalBinding = $false)]
 param(
-  [Parameter()][string]$EnvFile = (Join-Path $PSScriptRoot "..\mobile\.env"),
+  [Parameter()][string]$EnvFile = "",
   [Parameter()][string]$Target = "",
   [Parameter()][string]$DevHost = "",
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$FlutterArgs
 )
 $ErrorActionPreference = "Stop"
+if ($PSBoundParameters.ContainsKey('Debug') -or $DebugPreference -ne 'SilentlyContinue') {
+  if ($FlutterArgs -notcontains "--debug" -and $FlutterArgs -notcontains "--release") { $FlutterArgs += "--debug" }
+}
+if (-not $PSScriptRoot) { $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition }
+if (-not $EnvFile) { $EnvFile = (Join-Path $PSScriptRoot "..\mobile\.env") }
 if (-not (Test-Path $EnvFile)) { throw "env file not found: $EnvFile" }
 
 $envDart = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "lib\core\env.dart")
 $allowed = @{}
-foreach ($m in [regex]::Matches($envDart, "fromEnvironment\('([A-Z0-9_]+)'\)")) { $allowed[$m.Groups[1].Value] = $true }
+foreach ($m in [regex]::Matches($envDart, "fromEnvironment\('([A-Z0-9_]+)'")) { $allowed[$m.Groups[1].Value] = $true }
 
 $all = [ordered]@{}
 foreach ($raw in Get-Content -LiteralPath $EnvFile) {

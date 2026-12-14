@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/env.dart';
@@ -24,6 +26,7 @@ class TvLoginScreen extends StatefulWidget {
 class _TvLoginScreenState extends State<TvLoginScreen> with SingleTickerProviderStateMixin {
   final _code = TextEditingController();
   bool _isLoggingIn = false;
+  Timer? _feedbackTimer;
 
   late final AnimationController _intro =
       AnimationController(vsync: this, duration: const Duration(milliseconds: 800))..forward();
@@ -35,17 +38,23 @@ class _TvLoginScreenState extends State<TvLoginScreen> with SingleTickerProvider
   void initState() {
     super.initState();
     _code.addListener(() => setState(() {}));
+    SocketsService.instance.socketConnect();
     // Registered once (RN added a new listener on every button press).
     SocketsService.instance.on('feedback-user-login', _onFeedback);
   }
 
   dynamic _onFeedback(dynamic _) {
-    if (mounted) setState(() => _isLoggingIn = false);
+    _feedbackTimer?.cancel();
+    if (!mounted || !_isLoggingIn) return null;
+    setState(() => _isLoggingIn = false);
+    _code.clear();
+    showUkoAlert(context, 'Success', 'TV signed in.');
     return null;
   }
 
   @override
   void dispose() {
+    _feedbackTimer?.cancel();
     SocketsService.instance.off('feedback-user-login', _onFeedback);
     _intro.dispose();
     _code.dispose();
@@ -53,7 +62,7 @@ class _TvLoginScreenState extends State<TvLoginScreen> with SingleTickerProvider
   }
 
   Future<void> _handleLogin() async {
-    final code = _code.text.trim();
+    final code = _code.text.trim().toLowerCase();
     if (code.isEmpty) return;
     setState(() => _isLoggingIn = true);
     final userEmail = await Prefs.user;
@@ -73,6 +82,13 @@ class _TvLoginScreenState extends State<TvLoginScreen> with SingleTickerProvider
       return;
     }
     await RemoteService.instance.tvLogin(code, userEmail);
+    _feedbackTimer?.cancel();
+    _feedbackTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted || !_isLoggingIn) return;
+      setState(() => _isLoggingIn = false);
+      _code.clear();
+      showUkoAlert(context, 'TV Approved', 'Access code approved. Your TV will sign in shortly.');
+    });
   }
 
   @override
@@ -106,7 +122,10 @@ class _TvLoginScreenState extends State<TvLoginScreen> with SingleTickerProvider
                     const SizedBox(height: 30),
                     TextField(
                       controller: _code,
-                      obscureText: true,
+                      obscureText: false,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      textCapitalization: TextCapitalization.none,
                       enabled: !_isLoggingIn,
                       style: const TextStyle(color: Colors.white),
                       onSubmitted: (_) => disabled ? null : _handleLogin(),

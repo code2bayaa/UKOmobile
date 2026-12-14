@@ -82,15 +82,26 @@ class LatestCarousel extends StatefulWidget {
 class _LatestCarouselState extends State<LatestCarousel> {
   List<Map<String, dynamic>> _movies = [];
 
+  String get _index => 'latest_${widget.wireframe}_movie';
+
+  Map<String, Map<String, String>> get _temp => {
+    _index: const {'api': 'discover/movie', 'type': 'movie'},
+  };
+
   @override
   void initState() {
     super.initState();
-    _init(runContent: const ['latest movie'], adjustable: true);
+    _init(runContent: [_index], adjustable: true);
   }
 
-  static const _temp = {
-    'latest movie': {'api': 'discover/movie', 'type': 'movie'},
-  };
+  @override
+  void didUpdateWidget(covariant LatestCarousel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.wireframe != widget.wireframe || oldWidget.api != widget.api) {
+      setState(() => _movies = []);
+      _init(runContent: [_index], adjustable: true);
+    }
+  }
 
   Future<void> _init({required List<String> runContent, int? page, bool adjustable = false}) async {
     final currentDate = isoDateToday();
@@ -110,11 +121,16 @@ class _LatestCarouselState extends State<LatestCarousel> {
       final insertContent = (await Future.wait(runContent.map((actualIndex) async {
         final p = page ?? 1;
         final t = _temp[actualIndex]!;
-        final formatted = DateTime.now().subtract(const Duration(days: 7)).toUtc().toIso8601String().substring(0, 10);
+        final formatted = DateTime.now().subtract(const Duration(days: 30)).toUtc().toIso8601String().substring(0, 10);
         final today = DateTime.now().toUtc().toIso8601String().substring(0, 10);
-        final json = await Http.getJson(
-            '${k.movieDb}${t['api']}?api_key=${k.apiKey}&language=en-US&page=$p${widget.api}&sort_by=first_air_date.desc&release_date.gte=$formatted&release_date.lte=$today');
-        final results = json is Map ? asMapList(json['results']) : <Map<String, dynamic>>[];
+        var json = await Http.getJson(
+            '${k.movieDb}${t['api']}?api_key=${k.apiKey}&language=en-US&page=$p${widget.api}&sort_by=primary_release_date.desc&release_date.gte=$formatted&release_date.lte=$today');
+        var results = json is Map ? asMapList(json['results']) : <Map<String, dynamic>>[];
+        if (results.isEmpty) {
+          json = await Http.getJson(
+              '${k.movieDb}${t['api']}?api_key=${k.apiKey}&language=en-US&page=$p${widget.api}&sort_by=popularity.desc');
+          results = json is Map ? asMapList(json['results']) : <Map<String, dynamic>>[];
+        }
         if (results.isEmpty) return null;
         if (mounted) {
           setState(() {
@@ -138,7 +154,7 @@ class _LatestCarouselState extends State<LatestCarousel> {
         }
         return <String, dynamic>{
           'page': p,
-          'results': json['results'],
+          'results': json['results'] ?? results,
           'total_pages': json['total_pages'],
           'total_results': json['total_results'],
           'index': actualIndex,
@@ -148,20 +164,26 @@ class _LatestCarouselState extends State<LatestCarousel> {
           .whereType<Map<String, dynamic>>()
           .toList();
 
-      Gql.mutate(_insertMoviesCollectionMutation, {
-        'data': insertContent,
-        'date': currentDate,
-        'hashedKey': hashedKey,
-      });
+      if (insertContent.isNotEmpty) {
+        Gql.mutate(_insertMoviesCollectionMutation, {
+          'data': insertContent,
+          'date': currentDate,
+          'hashedKey': hashedKey,
+        });
+      }
     }
 
     final data = await Gql.query(_fetchMoviesCollectionQuery, {'data': movieWrap, 'hashedKey': hashedKey});
     final mc = data?['movieCollection'];
     if (mc is Map && mc['message'] != 'not initialized' && !truthy(mc['error']) && mc['data'] is List) {
-      if (mounted) setState(() => _movies = asMapList(mc['data']));
-    } else {
-      await freshFetch();
+      final list = asMapList(mc['data']);
+      final hasResults = list.isNotEmpty && asMapList(list.first['results']).isNotEmpty;
+      if (hasResults && mounted) {
+        setState(() => _movies = list);
+        return;
+      }
     }
+    await freshFetch();
   }
 
   @override

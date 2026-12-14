@@ -288,7 +288,7 @@ class _EdenSerieScreenState extends State<EdenSerieScreen> {
                     SizedBox(
                       width: btnW,
                       child: PillButton(
-                          label: ' start a reaction', icon: Icons.groups, onTap: () => _playEpisode(_firstPlayable!, reaction: true)),
+                          label: ' start a watch party', icon: Icons.groups, onTap: () => _playEpisode(_firstPlayable!, reaction: true)),
                     ),
                 ],
               ),

@@ -22,7 +22,7 @@ class SocketsService {
     final url = Env.isDev ? Env.socketApiSandbox : Env.socketApiLive;
     if (kDebugMode) debugPrint('socket url: $url');
     _socket = io.io(
-      url.isEmpty ? 'http://127.0.0.1:8082' : url,
+      url.isEmpty ? 'https://uko-sockets.onrender.com' : url,
       io.OptionBuilder().setTransports(['websocket']).disableAutoConnect().build(),
     );
     // Fires on the first connect and on every reconnect.

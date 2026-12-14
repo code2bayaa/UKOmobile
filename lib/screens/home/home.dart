@@ -89,7 +89,7 @@ class _TabSwitch extends StatelessWidget {
   final _HomeTab current;
   final ValueChanged<_HomeTab> onChanged;
 
-  static const _labels = {_HomeTab.eden: 'Mini series', _HomeTab.blockbuster: 'Blockbusters'};
+  static const _labels = {_HomeTab.eden: 'Shorts', _HomeTab.blockbuster: 'Blockbusters'};
 
   @override
   Widget build(BuildContext context) {

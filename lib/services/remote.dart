@@ -86,8 +86,10 @@ class TvPaths {
       case 'bollywood':
         return tv ? tvBollywood : moviesBollywood;
       case 'korean':
+      case 'korea':
         return tv ? tvKorean : moviesKorean;
       case 'china':
+      case 'chinese':
         return tv ? tvChina : moviesChina;
     }
     throw ArgumentError('unknown platform $key');

@@ -1,4 +1,5 @@
 // Port of mobile/app/(tabs)/tv/episode.tsx
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../core/env.dart';
@@ -13,6 +14,7 @@ import '../../services/profile.dart';
 import '../../services/remote.dart';
 import '../../widgets/common.dart';
 import '../../widgets/play_phone_prompt.dart';
+import '../video/now_store.dart';
 import 'season_episode_parts.dart';
 import '../../widgets/no_credits.dart';
 
@@ -37,6 +39,14 @@ const String _fetchEpisodeQuery = r'''
                         fileName
                         week
                         quality
+                    }
+                    player {
+                        type
+                        index
+                        token
+                        quality
+                        size
+                        stream
                     }
                     still_path
                     vote_average
@@ -184,6 +194,7 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
   Map<String, dynamic>? _checkURL;
   Map<String, dynamic>? _serie;
   String? _images;
+  String? _logo;
   Map<String, dynamic>? _credits;
   Map<String, dynamic>? _imdb;
   // ignore: unused_field
@@ -191,6 +202,8 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
   bool _opening = false;
   // from tv/id "start a reaction": open the player with the reaction set-up once this episode can play
   late bool _autoReaction = P.boolOf(widget.params, 'startReaction');
+  // from tv/id or tv/season play button: open the player once this episode is ready
+  late bool _autoPlay = P.boolOf(widget.params, 'startPlay');
 
   Map<String, dynamic> get _p => widget.params;
   dynamic get _id => _p['id'];
@@ -224,6 +237,8 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
       _layouts = gate == PlayGate.allowed;
       _needsPhone = gate == PlayGate.needsPhone;
     });
+    if (_autoPlay) _maybeAutoPlay();
+    if (_autoReaction) _maybeAutoReaction();
   }
 
   // ---------------------------------------------------------------- imdb
@@ -284,6 +299,8 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
       String path = '';
       final stills = tallestImage(data['stills']);
       if (stills != null && stills.path != null) path = stills.path!;
+      final logos = tallestImage(data['logos']);
+      final logo = logos?.path;
       Gql.mutate(kAddImageMutation, {
         'meta_data': {
           'type': 'tv',
@@ -291,8 +308,9 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
           'episode': parseIntOr(_episode, -1),
           'id': parseIntOr(_id, -1),
         },
-        'data': {'id': data['id'], 'path': path},
+        'data': {'id': data['id'], 'path': path, if (logo != null && logo.isNotEmpty) 'logo': logo},
       });
+      if (mounted && truthy(logo)) setState(() => _logo = logo);
       return path;
     }
 
@@ -305,11 +323,19 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
     final image = fetched?['image'];
     String? path;
     if (image is Map && truthy(image['success']) && image['data'] is Map) {
-      path = (image['data'] as Map)['path'] as String?;
+      final data = image['data'] as Map;
+      path = data['path'] as String?;
+      final logo = data['logo']?.toString();
+      if (mounted && truthy(logo)) setState(() => _logo = logo);
     } else {
       path = await freshFetch();
     }
-    if (mounted) setState(() => _images = path);
+    if (mounted) {
+      setState(() {
+        _images = path;
+        _logo ??= P.logo(_p);
+      });
+    }
   }
 
   // ---------------------------------------------------------------- episode
@@ -428,11 +454,18 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
   }
 
   bool get _hasServerUrl => _serie != null && truthy(_serie!['url']);
+  bool get _hasPlayerToken => _serie?['player'] is Map && truthy((_serie!['player'] as Map)['token']);
 
   void _maybeAutoReaction() {
-    if (!_autoReaction || !_layouts || _serie == null || !(_hasServerUrl || _checkURL != null)) return;
+    if (!_autoReaction || !_layouts || _serie == null || !(_hasServerUrl || _checkURL != null || _hasPlayerToken)) return;
     _autoReaction = false;
     _openPlay(reaction: true);
+  }
+
+  void _maybeAutoPlay() {
+    if (!_autoPlay || !_layouts || _serie == null) return;
+    _autoPlay = false;
+    _openPlay();
   }
 
   // ---------------------------------------------------------------- play
@@ -459,9 +492,11 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
         'season': serie['season_number'],
         'episode': serie['episode_number'],
         'background': _images,
+        if (truthy(_logo ?? P.logo(_p))) 'logo': _logo ?? P.logo(_p),
         'date': serie['air_date'],
         'imdbId': _imdb?['imdb_id'],
         'anime': _anime,
+        'auto': true,
       };
 
   Future<void> _goToSpeed(Map<String, dynamic> serie, {bool reaction = false}) async {
@@ -479,17 +514,23 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
 
     var hasCredits = false;
     var hasPaid = false;
+    var rentElapsed = false;
+    final email = await Prefs.user;
 
     final paid = await Http.postJson(Api.userPaid, {
       'id': _episodeID,
-      'email': await Prefs.user,
+      'email': email,
     });
     if (paid is Map) {
       debugPrint('${paid['message']}');
-      if (truthy(paid['status'])) hasPaid = true;
+      if (truthy(paid['status'])) {
+        hasPaid = true;
+      } else if (paid['message'] == 'day for movie credits ended') {
+        rentElapsed = true;
+      }
     }
 
-    final credits = await Http.getJson(Api.checkUserCredits);
+    final credits = await Http.postJson(Api.checkUserCredits, {'username': email});
     final sum = credits is Map ? credits['sum'] : null;
     // affordable for one movie | episode
     if (truthy(sum) && toNum(sum) > 49) hasCredits = true;
@@ -497,10 +538,18 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
     if (!mounted) return;
     if (!hasCredits && !hasPaid) {
       if (await promptGuestSignUp(context) || !mounted) return;
-      showUkoAlert(context, 'NO CREDITS', 'add more credits');
+      showUkoAlert(
+        context,
+        'NO CREDITS',
+        rentElapsed ? 'Previous 1-day rental elapsed. Add more credits' : 'add more credits',
+      );
       return;
     }
+    if (rentElapsed && !hasPaid) {
+      showUkoSnack(context, 'info', 'Rent elapsed — re-renting with 50 credits...');
+    }
     final dashSource = url is Map ? url : check;
+    final urlPath = (url is Map ? url['fileName'] : null) ?? (check != null ? check['fileName'] : null);
     _navRoute(Routes.videoSpeed, {
       'stream': 'tv',
       'id': _episodeID,
@@ -508,11 +557,13 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
       'season': serie['season_number'],
       'episode': serie['episode_number'],
       'background': _images,
+      if (truthy(_logo ?? P.logo(_p))) 'logo': _logo ?? P.logo(_p),
       'dash': dashSource != null && dashSource.containsKey('dash'),
       'serieID': _id,
       'serie_name': _name,
       'date': serie['air_date'],
       'imdbId': _imdb?['imdb_id'],
+      if (truthy(urlPath)) 'url_path': urlPath,
       if (reaction) 'startParty': true,
     });
   }
@@ -521,11 +572,79 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
   Future<void> _openPlay({bool reaction = false}) async {
     final serie = _serie;
     if (serie == null || _opening) return;
-    if (reaction && !(_hasServerUrl || _checkURL != null)) return showUkoSnack(context, 'error', "Reactions need a UKO copy - this title only plays from an outside stream");
+    if (reaction && !(_hasServerUrl || _checkURL != null || _hasPlayerToken)) return showUkoSnack(context, 'error', "Watch parties need a UKO copy - this title only plays from an outside stream");
     _opening = true;
     try {
       if (_hasServerUrl || _checkURL != null) {
         await _goToSpeed(serie, reaction: reaction);
+      } else if (serie['player'] is Map && truthy((serie['player'] as Map)['token'])) {
+        final player = serie['player'] as Map;
+        final storeAirDate = serie['air_date'];
+        unawaited(storeForPlayer(
+          player: player,
+          url: serie['url'],
+          checkUrl: _checkURL,
+          id: _episodeID,
+          serieID: _id,
+          anime: _anime,
+          stream: 'episode',
+          name: _name,
+          season: serie['season_number'],
+          episode: serie['episode_number'],
+          imdbId: _imdb?['imdb_id'],
+          year: storeAirDate is String && storeAirDate.length >= 4 ? storeAirDate.substring(0, 4) : storeAirDate,
+          date: storeAirDate,
+        ));
+        final res = await Http.postJson(Api.play, {
+          'token': player['token'],
+          'id': _episodeID,
+          'index': player['index'],
+          'quality': player['quality'],
+          'stream': player['stream'],
+          'size': player['size'],
+        });
+        if (!mounted) return;
+        if (res is Map && truthy(res['status'])) {
+          final airDate = serie['air_date'];
+          final playState = {
+            'id': _episodeID,
+            'index': player['index'],
+            'type': player['type'],
+            'background': _images ?? _background,
+            if (truthy(_logo ?? P.logo(_p))) 'logo': _logo ?? P.logo(_p),
+            'player': {
+              'index': player['index'],
+              'type': player['type'] ?? 'movie',
+              'id': _episodeID,
+              'token': player['token'],
+              'quality': player['quality'],
+              'size': player['size'],
+              'stream': 'tv',
+              'mode': 'tv',
+            },
+            'serieID': _id,
+            'serie_name': _name,
+            'season': serie['season_number'],
+            'episode': serie['episode_number'],
+            'date': airDate,
+            'year': airDate is String ? (airDate.length >= 4 ? airDate.substring(0, 4) : airDate) : null,
+            'imdbId': _imdb?['imdb_id'],
+            'anime': _anime,
+            'token': player['token'],
+            'quality': player['quality'],
+            'size': player['size'],
+            'stream': player['stream'] ?? 'episode',
+            'url': res['url'],
+            if (reaction) 'startParty': true,
+          };
+          _navRoute(Routes.videoPlay, playState);
+          return;
+        }
+        final airDate = serie['air_date'];
+        _navRoute(Routes.videoStream, {
+          ..._streamState(serie),
+          'year': airDate is String ? (airDate.length >= 4 ? airDate.substring(0, 4) : airDate) : null,
+        });
       } else if (truthy(_direct)) {
         _navRoute(Routes.videoPlay, {
           'id': _direct,
@@ -555,6 +674,9 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
     switch (route) {
       case Routes.videoSpeed:
         RemoteService.instance.route(TvPaths.videoSpeed, state);
+      case Routes.videoPlay:
+      case Routes.videoVlc:
+        RemoteService.instance.route(TvPaths.third, state);
       case Routes.tvSimilar:
         RemoteService.instance.route(TvPaths.tvSimilar, state);
       case Routes.tvRecommendation:
@@ -598,8 +720,8 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
           PillButton(label: 'play', icon: Icons.play_arrow, filled: true, onTap: _openPlay)
         else if (_needsPhone)
           PlayPhonePrompt(onReturn: _runPlayGate),
-        // PRD #11: only an episode with its own UKO copy can host a reaction
-        if (_layouts && (_hasServerUrl || _checkURL != null)) PillButton(label: 'start a reaction', icon: Icons.groups, onTap: () => _openPlay(reaction: true)),
+        // PRD #11: an episode with a UKO copy (url) or mkv slow stream (player) can host a reaction
+        if (_layouts && (_hasServerUrl || _checkURL != null || _hasPlayerToken)) PillButton(label: 'start a watch party', icon: Icons.groups, onTap: () => _openPlay(reaction: true)),
         PillButton(
           label: 'similar',
           onTap: () => _navRoute(Routes.tvSimilar, {'stream': 'series', 'id': _id, 'background': _images}),
@@ -618,6 +740,7 @@ class _EpisodeScreenState extends State<EpisodeScreen> {
     final credits = _credits;
     if (serie == null || credits == null) return const LoadingView();
     if (_autoReaction) WidgetsBinding.instance.addPostFrameCallback((_) => _maybeAutoReaction());
+    if (_autoPlay) WidgetsBinding.instance.addPostFrameCallback((_) => _maybeAutoPlay());
 
     final guestStars = asMapList(credits['guest_stars']);
     final cast = asMapList(credits['cast']);

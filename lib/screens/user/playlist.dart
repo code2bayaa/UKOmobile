@@ -49,6 +49,7 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
     } else if (data is Map && truthy(data['error'])) {
       showUkoAlert(context, 'Error', '${data['error']}');
     } else {
+      setState(() => _playlist = []);
       showUkoAlert(context, 'Empty', 'add more movies');
     }
   }
@@ -65,14 +66,30 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
     }
   }
 
-  Future<void> _removePlaylist(dynamic id) async {
+  Future<void> _removePlaylist(dynamic id, String type) async {
     final data = await Http.postJson(Api.removePlaylist, {
       'id': id,
+      'type': type,
       'email': await Prefs.user,
     });
     if (!mounted) return;
     if (data is Map && truthy(data['status'])) {
-      showUkoAlert(context, 'success', '');
+      setState(() {
+        _playlist = _playlist
+            .map((g) {
+              if ('${g['type']}' != type) return g;
+              final results = asMapList(g['results']).where((item) => '${item['id']}' != '$id').toList();
+              final nextCount = toNum(g['count']).toInt() - 1;
+              return {
+                ...g,
+                'count': nextCount < 0 ? 0 : nextCount,
+                'results': results,
+              };
+            })
+            .where((g) => asMapList(g['results']).isNotEmpty)
+            .toList();
+      });
+      showUkoAlert(context, 'success', 'Removed from playlist');
     } else if (data is Map && truthy(data['error'])) {
       showUkoAlert(context, 'Error', '${data['error']}');
     } else {
@@ -89,16 +106,21 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
           child: InkWell(
             borderRadius: BorderRadius.circular(6),
             onTap: onTap,
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: Text(label, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(label, maxLines: 1, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
+                ),
+              ),
             ),
           ),
         ),
       );
 
   Widget _renderMovie(Map<String, dynamic> s, String type, double width) {
-    final title = or([s['name'], s['original_name']]) ?? '';
+    final title = s.displayTitle;
     return SizedBox(
       width: width,
       child: Column(
@@ -108,13 +130,16 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
           SizedBox(
             height: 180,
             width: double.infinity,
-            child: Picture(picture: or([s['profile_path'], s['poster_path'], s['backdrop_path']]) as String?),
+            child: InkWell(
+              onTap: () => _navRoute(type, {'id': s.idInt}),
+              child: Picture(picture: or([s['profile_path'], s['poster_path'], s['backdrop_path']]) as String?),
+            ),
           ),
           SizedBox(
             height: 25,
             child: Align(
               alignment: Alignment.centerLeft,
-              child: Text('$title',
+              child: Text(title,
                   maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white)),
             ),
           ),
@@ -124,9 +149,9 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
             ),
             child: Row(
               children: [
-                _pill(width * 0.48, UkoColors.green, 'watch', () => _navRoute(type, {'id': s.idInt})),
+                _pill(width * 0.48, UkoColors.green, 'read more', () => _navRoute(type, {'id': s.idInt})),
                 const SizedBox(width: 4),
-                _pill(width * 0.48, UkoColors.red, 'remove', () => _removePlaylist(s['id'])),
+                _pill(width * 0.48, UkoColors.red, 'remove', () => _removePlaylist(s['id'], type)),
               ],
             ),
           ),

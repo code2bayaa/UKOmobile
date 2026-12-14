@@ -9,8 +9,10 @@ import '../../core/theme.dart';
 import '../../core/util.dart';
 import '../../services/graphql.dart';
 import '../../services/remote.dart';
+import '../../routes.dart';
 import '../../widgets/common.dart';
 import 'collection.dart';
+import 'now_store.dart';
 import 'player_shared.dart';
 
 const String _fetchPlayQuery = r'''
@@ -69,10 +71,10 @@ const String _updatePlayMutation = r'''
       }
     ''';
 
-/// Port of app/video/stream.tsx: lists the torrent "collections" (qualities)
+/// Port of web play.jsx / app/video/stream.tsx: lists the torrent "collections" (qualities)
 /// for a movie / episode. Cached tokens come from the `play` GraphQL query;
-/// otherwise 4 parallel STREAM rounds (address 1..4) fetch fresh ones and
-/// store them with `updatePlay`.
+/// otherwise 5 parallel STREAM rounds (address 1..5) fetch fresh ones, store them
+/// with `Api.store` / `Api.storeSub`, and save them with `updatePlay`.
 class StreamScreen extends StatefulWidget {
   const StreamScreen({super.key, this.params = const {}});
   final Map<String, dynamic> params;
@@ -83,21 +85,37 @@ class StreamScreen extends StatefulWidget {
 
 class _StreamScreenState extends State<StreamScreen> {
   List<Map<String, dynamic>>? _play;
+  bool _noMoviesFound = false;
   num _maxRate = 0;
   Map<String, dynamic>? _bests;
-  double _target = 9.8;
+  bool _cam = false;
+  bool _isRefetching = false;
+  int _totalAutoCount = 0;
+  int _failedAutoCount = 0;
+  bool _isResolved = false;
+  int _autoProgress = 0;
+  bool _isAutoTesting = false;
+  List<dynamic>? _tokensToMutate;
 
   Map<String, dynamic> get p => widget.params;
   dynamic get _id => p['id'];
   dynamic get _stream => p['stream'];
   dynamic get _name => p['name'];
   dynamic get _year => p['year'];
+  dynamic get _resolvedYear {
+    if (_year != null && '$_year'.isNotEmpty && '$_year' != 'null') return _year;
+    final now = _parseDate(_date);
+    if (now != null) return now.year;
+    if (_date != null && '$_date'.length >= 4) return int.tryParse('$_date'.substring(0, 4));
+    return null;
+  }
   dynamic get _date => p['date'];
   dynamic get _imdbId => p['imdbId'];
   dynamic get _season => p['season'];
   dynamic get _episode => p['episode'];
   dynamic get _background => p['background'];
   dynamic get _anime => p['anime'];
+  bool get _isAnime => truthy(_anime) && '$_anime'.toLowerCase() != 'false' && '$_anime' != '0';
   dynamic get _serieID => p['serieID'];
 
   String get _type => _stream == 'series'
@@ -118,23 +136,6 @@ class _StreamScreenState extends State<StreamScreen> {
   DateTime? _parseDate(dynamic v) {
     if (v == null) return null;
     return DateTime.tryParse('$v');
-  }
-
-  /// checkCAM: every token is CAM and was uploaded on an earlier day of the
-  /// month than `date` -> refresh.
-  bool _checkCAM(List<Map<String, dynamic>> tokens) {
-    if (tokens.isEmpty) return false;
-    final now = _parseDate(_date);
-    bool checkDate(dynamic current) {
-      final then = _parseDate(current);
-      if (now == null || then == null) return false; // NaN comparison
-      return now.day > then.day;
-    }
-
-    return tokens.every((t) {
-      final q = t['quality'];
-      return checkDate(t['dateUploaded']) && truthy(q) && RegExp('CAM', caseSensitive: false).hasMatch('$q');
-    });
   }
 
   static bool _isSmall(dynamic size) =>
@@ -164,46 +165,93 @@ class _StreamScreenState extends State<StreamScreen> {
       if (first == 0 || second == 0) return 0;
       return (first - second).sign.toInt();
     });
-    return smallest.isNotEmpty ? [...smallest, ...largest] : [...largest];
+    final otherSized = list.where((t) => !_isSmall(t['size']) && !_isLarge(t['size'])).toList();
+    return [...smallest, ...largest, ...otherSized];
   }
 
-  /// cleanTokens (stream.tsx:153). [target] is the `target` state captured by
-  /// the calling closure.
-  List<Map<String, dynamic>> _cleanTokens(List<Map<String, dynamic>> tokens, double target) {
+  /// Port of web play.jsx cleanTokens.
+  List<Map<String, dynamic>> _mergeTokens(
+    List<Map<String, dynamic>> existing,
+    List<Map<String, dynamic>> incoming,
+  ) {
+    final seen = <String>{};
+    final unique = <Map<String, dynamic>>[];
+    for (final t in [...existing, ...incoming]) {
+      final token = t['token']?.toString() ?? '';
+      final link = t['link']?.toString() ?? '';
+      final key = token.isNotEmpty ? token : (link.isNotEmpty ? link : "${t['title']}_${t['quality']}_${t['size']}");
+      if (key.isNotEmpty && seen.add(key)) {
+        unique.add(t);
+      }
+    }
+    return _cleanTokens(unique);
+  }
+
+  List<Map<String, dynamic>> _cleanTokens(List<Map<String, dynamic>> tokens) {
     if (tokens.isEmpty) return [];
-    final sorted = _stableSort(
+    var sorted = _stableSort(
         List<Map<String, dynamic>>.from(tokens), (a, b) => (toNum(b['seeders']) - toNum(a['seeders'])).sign.toInt());
     final maxRate = toNum(sorted[0]['seeders']);
-
-    if (maxRate == 0) {
-      if (mounted) setState(() => _maxRate = 0);
-      return sorted
-          .map((t) => {...t, 'seeders': toNum(t['seeders']), 'leechers': toNum(t['leechers'])})
-          .toList();
-    }
-    var newSorted = sorted.where((t) => (toNum(t['seeders']) / maxRate) * 10 > target).toList();
-    newSorted = _smallThenLarge(newSorted);
-
-    if (newSorted.length < 5) {
-      if (mounted) setState(() => _target = _target - 0.3);
-      newSorted = sorted.where((t) => (toNum(t['seeders']) / maxRate) * 10 > 9.5).toList();
-      newSorted = _smallThenLarge(newSorted);
-    }
-
-    var indexed = 0;
-    var next = indexed + 1;
-    Map<String, dynamic>? best = newSorted.isNotEmpty ? newSorted[indexed] : null;
+    bool isBestChoice(Map<String, dynamic> t) =>
+        truthy(t['quality']) && RegExp('best choice', caseSensitive: false).hasMatch('${t['quality']}');
+    bool isAnimePortal(Map<String, dynamic> t) =>
+        _isAnime && (t['portal'] == 0 || t['portal'] == false);
     bool isCam(Map<String, dynamic>? b) =>
         b != null && truthy(b['quality']) && RegExp('CAM', caseSensitive: false).hasMatch('${b['quality']}');
-    while (isCam(best) && newSorted.length > next) {
-      best = newSorted[next];
-      indexed = next;
-      next += 1;
+    Map<String, dynamic>? pickBest(List<Map<String, dynamic>> list) {
+      var indexed = 0;
+      var next = 1;
+      Map<String, dynamic>? best = list.isNotEmpty ? list[indexed] : null;
+      while (isCam(best) && list.length > next) {
+        best = list[next];
+        indexed = next;
+        next += 1;
+      }
+      return best;
     }
+
+    if (maxRate == 0) {
+      final ordered = _smallThenLarge(sorted
+          .map((t) => {
+                ...t,
+                'rate': 10,
+                'seeders': toNum(t['seeders']),
+                'leechers': toNum(t['leechers']),
+                'portal': t['portal'] == false ? 0 : t['portal'],
+              })
+          .toList());
+      final best = pickBest(ordered);
+      if (mounted) {
+        setState(() {
+          _maxRate = 0;
+          _bests = best != null ? {...best} : null;
+        });
+      }
+      return ordered;
+    } else {
+      sorted = sorted.map((data) {
+        final rate = isBestChoice(data) ? 10 : ((toNum(data['seeders']) / maxRate) * 10);
+        return {...data, 'rate': rate};
+      }).toList();
+    }
+
+    var target = 9.8;
+    var newSorted = sorted.where((t) => toNum(t['rate']) > target || isBestChoice(t) || isAnimePortal(t)).toList();
+    newSorted = _smallThenLarge(newSorted);
+
+    var retry = 0;
+    while (newSorted.length < 5 && retry < 6 && target > 0.3) {
+      target -= 0.3;
+      newSorted = sorted.where((t) => toNum(t['rate']) > target || isBestChoice(t) || isAnimePortal(t)).toList();
+      newSorted = _smallThenLarge(newSorted);
+      retry++;
+    }
+
+    final best = pickBest(newSorted);
 
     if (mounted) {
       setState(() {
-        _bests = {...?best};
+        _bests = best != null ? {...best} : null;
         if (newSorted.isNotEmpty) _maxRate = maxRate;
       });
     }
@@ -213,27 +261,191 @@ class _StreamScreenState extends State<StreamScreen> {
               ...t,
               'seeders': truthy(t['seeders']) ? toNum(t['seeders']) : t['seeders'],
               'leechers': truthy(t['leechers']) ? toNum(t['leechers']) : t['leechers'],
+              'portal': t['portal'] == false ? 0 : t['portal'],
             })
         .toList();
+  }
+
+  void _nowStore(List<Map<String, dynamic>> moviesToStore) {
+    runNowStore(
+      moviesToStore,
+      id: _id,
+      anime: _anime,
+      stream: _stream,
+      serieID: _serieID,
+      name: _name,
+      season: _season,
+      episode: _episode,
+      imdbId: _imdbId,
+      year: _resolvedYear,
+      date: _date,
+      cam: _cam,
+    );
   }
 
   bool _alertedNoMovies = false;
   bool _alertedTryLater = false;
 
+  Future<void> _getMoreQualities() async {
+    if (_isRefetching) return;
+    setState(() {
+      _isRefetching = true;
+      _isAutoTesting = false;
+    });
+
+    try {
+      final now = DateTime.tryParse(_date ?? '');
+      final dayStr = now == null ? 'NaN' : now.day.toString().padLeft(2, '0');
+      final monthStr = now == null ? 'NaN' : now.month.toString().padLeft(2, '0');
+      final streamUrl = Api.stream;
+      if (streamUrl.isEmpty) return;
+
+      Future<dynamic> getStream(int round) async {
+        Future<dynamic> fetchSource() => Http.post(Api.stream, {
+              'name': _name,
+              'anime': _isAnime,
+              'imdbId': _imdbId,
+              'year': _resolvedYear,
+              'season': _season,
+              'episode': _episode,
+              'id': _id,
+              'serieID': _serieID,
+              'stream': _stream,
+              'address': round,
+              'day': dayStr,
+              'month': monthStr,
+            });
+
+        dynamic response;
+        bool ok(dynamic r) => r != null && r.statusCode >= 200 && r.statusCode < 300;
+        var count = 1;
+        while (!ok(response)) {
+          if (count > 5) break;
+          response = await fetchSource();
+          if (!mounted) return false;
+          if (count > 1) {
+            await Future<void>.delayed(const Duration(seconds: 5));
+            if (!mounted) return false;
+          }
+          count++;
+        }
+
+        if (!ok(response)) return false;
+        dynamic body;
+        try {
+          body = jsonDecode(utf8.decode(response.bodyBytes));
+        } catch (_) {
+          return false;
+        }
+        if (body is! Map || !mounted) return false;
+        if (truthy(body['status'])) {
+          _cam = truthy(body['CAMconvert']);
+          final movies = asMapList(body['movies']);
+          if (movies.isNotEmpty) return movies;
+        }
+        return false;
+      }
+
+      final portalRounds = _isAnime ? [1, 2, 3, 4, 5] : [2, 3, 4, 5];
+      final portals = await Future.wait([
+        for (final iter in portalRounds)
+          getStream(iter).then((movies) => (round: iter - 1, movies: movies)).catchError((Object e) {
+            debugPrint('Stream rejected: $e');
+            return (round: iter - 1, movies: false);
+          }),
+      ]);
+      if (!mounted) return;
+
+      final newlyFetchedTokens = <Map<String, dynamic>>[];
+      for (final p in portals) {
+        final round = p.round;
+        final portalResult = p.movies;
+        if (portalResult is! List<Map<String, dynamic>>) continue;
+
+        final presentSeason = portalResult.where((t) => t['season'] is List && (t['season'] as List).isNotEmpty).firstOrNull;
+        if (presentSeason != null) {
+          final noSeason = portalResult
+              .where((t) => t['season'] is! List || (t['season'] as List).isEmpty)
+              .map((t) => {...t, 'portal': round})
+              .toList();
+          final withSeason = asMapList(presentSeason['season']).map((t) => {...t, 'portal': round}).toList();
+          final cleanedNoSeason = _cleanTokens(noSeason);
+          final cleanedWithSeason = _cleanTokens(withSeason);
+          newlyFetchedTokens.addAll(cleanedNoSeason.map((t) => {...t, 'portal': round}));
+          newlyFetchedTokens.addAll(cleanedWithSeason.map((t) => {...t, 'portal': round}));
+        } else {
+          final cleaned = _cleanTokens(portalResult.map((t) => {...t, 'portal': round}).toList());
+          newlyFetchedTokens.addAll(cleaned);
+        }
+      }
+
+      if (newlyFetchedTokens.isNotEmpty) {
+        final existingTokens = (_play ?? []).whereType<Map<String, dynamic>>().toList();
+        final combined = _mergeTokens(existingTokens, newlyFetchedTokens);
+
+        if (mounted) {
+          setState(() {
+            _noMoviesFound = false;
+            _play = combined;
+            _tokensToMutate = combined;
+            if (combined.isNotEmpty) {
+              _maxRate = toNum(combined[0]['seeders']);
+            }
+          });
+        }
+        _nowStore(combined);
+
+        const allowedKeys = {
+          'title',
+          'link',
+          'seeders',
+          'leechers',
+          'size',
+          'dateUploaded',
+          'quality',
+          'imdbId',
+          'imdbLink',
+          'token',
+          'portal',
+        };
+        try {
+          await Gql.mutate(_updatePlayMutation, {
+            'type': _type,
+            'season': parseIntOr(_season, -1),
+            'episode': parseIntOr(_episode, -1),
+            'id': parseIntOr(_id, -1),
+            'tokens': combined
+                .map((v) => {
+                      for (final e in v.entries)
+                        if (allowedKeys.contains(e.key)) e.key: e.value,
+                    })
+                .toList(),
+            'token_expire': jsIsoNow(),
+          });
+        } catch (err) {
+          debugPrint('mutateUpdatePlay in getMoreQualities error: $err');
+        }
+      }
+    } catch (e) {
+      debugPrint('getMoreQualities error: $e');
+    } finally {
+      if (mounted) setState(() => _isRefetching = false);
+    }
+  }
+
   Future<void> _fetchFresh() async {
     final now = _parseDate(_date);
     final dayStr = now == null ? 'NaN' : '${now.day}'.padLeft(2, '0');
     final monthStr = now == null ? 'NaN' : '${now.month}'.padLeft(2, '0');
-    final target = _target; // closure value, like the RN useCallback
     _alertedNoMovies = false;
     _alertedTryLater = false;
 
-    Future<void> getStream(int round) async {
+    Future<dynamic> getStream(int round) async {
       Future<dynamic> fetchSource() => Http.post(Api.stream, {
             'name': _name,
-            'anime': _anime,
+            'anime': _isAnime,
             'imdbId': _imdbId,
-            'year': _year,
+            'year': _resolvedYear,
             'season': _season,
             'episode': _episode,
             'id': _id,
@@ -250,64 +462,170 @@ class _StreamScreenState extends State<StreamScreen> {
       while (!ok(response)) {
         if (count > 5) break;
         response = await fetchSource();
-        if (!mounted) return;
+        if (!mounted) return false;
         if (count > 1) {
           await Future<void>.delayed(const Duration(seconds: 30));
-          if (!mounted) return;
+          if (!mounted) return false;
         }
         count++;
       }
 
       if (!ok(response)) {
-        if (!_alertedTryLater) {
+        if (!_alertedTryLater && mounted) {
           _alertedTryLater = true;
           showUkoAlert(context, 'error', 'try again later');
         }
-        return;
+        return false;
       }
 
       dynamic body;
       try {
         body = jsonDecode(utf8.decode(response.bodyBytes));
       } catch (_) {
-        return;
+        return false;
       }
-      if (body is! Map || !mounted) return;
+      if (body is! Map || !mounted) return false;
       final error = body['error'];
       if (error != null && error == 'No movies found matching the criteria') {
         if (!_alertedNoMovies) {
           _alertedNoMovies = true;
-          showUkoAlert(context, 'error', '$error');
+          showUkoAlert(context, 'server $round: looking at next server', '$error');
         }
-        return;
+        return false;
+      } else if (error != null && error == 'Network error. Try again later') {
+        if (!_alertedTryLater) {
+          _alertedTryLater = true;
+          showUkoAlert(context, 'server $round:$error', '$error');
+        }
+        return false;
       }
       if (truthy(body['status'])) {
+        _cam = truthy(body['CAMconvert']);
         final movies = asMapList(body['movies']);
         if (movies.isNotEmpty) {
-          final cleaned = _cleanTokens(movies, target);
-          if (!mounted) return;
-          setState(() => _play = [...?_play, ...cleaned]);
-          Gql.mutate(_updatePlayMutation, {
-            'type': _type,
-            'season': parseIntOr(_season, -1),
-            'episode': parseIntOr(_episode, -1),
-            'id': parseIntOr(_id, -1),
-            'tokens': cleaned.map((v) => {...v, 'portal': round}).toList(),
-            'token_expire': jsIsoNow(),
-          });
+          return movies;
         }
       }
-      debugPrint('round ${body['portal']}');
+      return false;
     }
 
     try {
-      await Future.wait([for (var i = 1; i <= 4; i++) getStream(i)]);
+      final portalRounds = _isAnime ? [1, 2, 3, 4, 5] : [2, 3, 4, 5];
+      final portals = await Future.wait([
+        for (final iter in portalRounds)
+          getStream(iter).then((movies) => (round: iter - 1, movies: movies)).catchError((Object e) {
+            debugPrint('Stream rejected: $e');
+            return (round: iter - 1, movies: false);
+          }),
+      ]);
+      if (!mounted) return;
+
+      if (portals.every((p) => p.movies == false)) {
+        setState(() {
+          _noMoviesFound = true;
+          _play = const [];
+        });
+        return;
+      }
+
+      final cleanedTokens = <Map<String, dynamic>>[];
+      final portalGroups = <List<Map<String, dynamic>>>[];
+
+      for (final p in portals) {
+        final round = p.round;
+        final portalResult = p.movies;
+        if (portalResult is! List<Map<String, dynamic>>) continue;
+
+        final presentSeason = portalResult.where((t) => t['season'] is List && (t['season'] as List).isNotEmpty).firstOrNull;
+        if (presentSeason != null) {
+          final noSeason = portalResult
+              .where((t) => t['season'] is! List || (t['season'] as List).isEmpty)
+              .map((t) => {...t, 'portal': round})
+              .toList();
+          final withSeason = asMapList(presentSeason['season']).map((t) => {...t, 'portal': round}).toList();
+          final cleanedNoSeason = _cleanTokens(noSeason);
+          final cleanedWithSeason = _cleanTokens(withSeason);
+
+          final taggedNoSeason = cleanedNoSeason.map((t) => {...t, 'portal': round}).toList();
+          final taggedWithSeason = cleanedWithSeason.map((t) => {...t, 'portal': round}).toList();
+
+          portalGroups.add([...taggedNoSeason, ...taggedWithSeason]);
+          cleanedTokens.addAll([...taggedNoSeason, ...taggedWithSeason]);
+        } else {
+          final cleaned = _cleanTokens(portalResult.map((t) => {...t, 'portal': round}).toList());
+          portalGroups.add(cleaned);
+          cleanedTokens.addAll(cleaned);
+        }
+      }
+
+      final allTokens = [for (final g in portalGroups) ...g];
+      if (allTokens.isNotEmpty) {
+        _nowStore(allTokens);
+      }
+      _tokensToMutate = cleanedTokens;
+
+      if (cleanedTokens.isEmpty) {
+        if (mounted) {
+          setState(() {
+            _noMoviesFound = true;
+            _play = const [];
+          });
+        }
+        return;
+      }
+
+      final bestOverall = cleanedTokens
+              .where((t) => !(truthy(t['quality']) && RegExp('CAM', caseSensitive: false).hasMatch('${t['quality']}')))
+              .firstOrNull ??
+          cleanedTokens.first;
+      if (mounted) {
+        setState(() {
+          _bests = {...bestOverall};
+          _play = [...cleanedTokens];
+          if (_isAuto) {
+            _totalAutoCount = _play!.length + (_bests != null ? 1 : 0);
+            _failedAutoCount = 0;
+            _isResolved = false;
+            _autoProgress = 100;
+            _isAutoTesting = true;
+          }
+        });
+      }
+
+      if (cleanedTokens.isNotEmpty) {
+        final allowedKeys = {
+          'title',
+          'link',
+          'seeders',
+          'leechers',
+          'size',
+          'dateUploaded',
+          'quality',
+          'imdbId',
+          'imdbLink',
+          'token',
+          'portal',
+        };
+        Gql.mutate(_updatePlayMutation, {
+          'type': _type,
+          'season': parseIntOr(_season, -1),
+          'episode': parseIntOr(_episode, -1),
+          'id': parseIntOr(_id, -1),
+          'tokens': cleanedTokens
+              .map((v) => {
+                    for (final e in v.entries)
+                      if (allowedKeys.contains(e.key)) e.key: e.value,
+                  })
+              .toList(),
+          'token_expire': jsIsoNow(),
+        });
+      }
     } catch (e) {
       debugPrint('fetchFresh error $e');
     }
   }
 
-  Future<void> _fetchToken() async {
+  Future<void> _fetchToken([int round = 1]) async {
     if (_play != null) return;
     final data = await Gql.query(_fetchPlayQuery, {
       'type': _type,
@@ -316,18 +634,40 @@ class _StreamScreenState extends State<StreamScreen> {
       'id': parseIntOr(_id, -1),
     });
     if (!mounted) return;
+    if (round == 1 && data == null) {
+      await _fetchToken(2);
+      return;
+    }
     final play = data?['play'];
     final tokens = play is Map && play['tokens'] is List ? asMapList(stripTypename(play['tokens'])) : null;
     if (play is! Map ||
         play['error'] == 'no records found' ||
         play['error'] == 'no token found' ||
+        play['error'] == 'no token(s) found' ||
         tokens == null ||
-        _checkCAM(tokens)) {
+        tokens.isEmpty) {
       await _fetchFresh();
     } else {
       if (tokens.isNotEmpty) setState(() => _maxRate = toNum(tokens[0]['seeders']));
-      final cleaned = _cleanTokens(tokens, _target);
-      if (mounted) setState(() => _play = [...cleaned]);
+      final cleaned = _cleanTokens(tokens);
+      if (cleaned.isNotEmpty) {
+        debugPrint("now storing...");
+        _nowStore(cleaned);
+        if (mounted) {
+          setState(() {
+            _play = [...cleaned];
+            if (_isAuto) {
+              _totalAutoCount = _play!.length + (_bests != null ? 1 : 0);
+              _failedAutoCount = 0;
+              _isResolved = false;
+              _autoProgress = 100;
+              _isAutoTesting = true;
+            }
+          });
+        }
+      } else {
+        await _fetchFresh();
+      }
     }
   }
 
@@ -336,7 +676,97 @@ class _StreamScreenState extends State<StreamScreen> {
     showAwesomeAlert(context, title, message);
   }
 
-  Widget _collection(Map<String, dynamic> t, int index, bool connected, {Key? key}) {
+  bool get _isAuto => widget.params['auto'] == true;
+  bool get _fromMoreQuality => truthy(p['fromMoreQuality']);
+
+  void _handlePlaySuccess(Map<String, dynamic> navState) async {
+    if (_isAuto) {
+      if (_isResolved) return;
+      _isResolved = true;
+    }
+    setState(() => _isAutoTesting = false);
+
+    if (!_isAuto || _fromMoreQuality) {
+      final tokenVal = navState['token'];
+      final allTokens = <Map<String, dynamic>>[
+        if (_bests != null) _bests!,
+        ...?_play,
+      ];
+      final matched = allTokens.cast<Map<String, dynamic>?>().firstWhere(
+            (t) => t != null && t['token'] == tokenVal,
+            orElse: () => null,
+          );
+      replaceInCloudStore(
+        <String, dynamic>{
+          if (matched != null) ...matched,
+          'token': tokenVal ?? matched?['token'],
+          'quality': navState['quality'] ?? matched?['quality'],
+          'size': navState['size'] ?? matched?['size'],
+          'stream': navState['stream'] ?? _stream ?? matched?['stream'],
+        },
+        id: _id,
+        anime: _isAnime,
+        stream: _stream,
+        serieID: _serieID,
+        name: _name,
+        season: _season,
+        episode: _episode,
+        imdbId: _imdbId,
+        year: _resolvedYear,
+        date: _date,
+        cam: _cam,
+      );
+    }
+
+    // mutate DB with tokens ONLY when response is true
+    final tokensToSave = _tokensToMutate ?? _play;
+    if (tokensToSave != null && tokensToSave.isNotEmpty) {
+      const allowedKeys = {
+        'title', 'link', 'seeders', 'leechers', 'size',
+        'dateUploaded', 'quality', 'imdbId', 'imdbLink', 'token', 'portal',
+      };
+      try {
+        await Gql.mutate(_updatePlayMutation, {
+          'type': _type,
+          'season': parseIntOr(_season, -1),
+          'episode': parseIntOr(_episode, -1),
+          'id': parseIntOr(_id, -1),
+          'tokens': tokensToSave
+              .map((v) => {
+                    for (final e in (v as Map).entries)
+                      if (allowedKeys.contains(e.key)) e.key: e.value,
+                  })
+              .toList(),
+          'token_expire': jsIsoNow(),
+        });
+      } catch (err) {
+        debugPrint("mutateUpdatePlay on success error: $err");
+      }
+    }
+
+    await ActivePlayerRegistry.instance.closeActive();
+    if (mounted) {
+      Nav.push(context, Routes.videoPlay, navState);
+    }
+  }
+
+  void _handlePlayFailure(int index) {
+    if (_isResolved) return;
+    _failedAutoCount++;
+    final total = _totalAutoCount > 0 ? _totalAutoCount : 1;
+    final remaining = (_totalAutoCount - _failedAutoCount).clamp(0, _totalAutoCount);
+    final pct = ((remaining / total) * 100).round();
+    setState(() {
+      _autoProgress = pct;
+    });
+
+    if (_failedAutoCount >= total) {
+      setState(() => _isAutoTesting = false);
+      _alert('Movie not ready', 'try again later');
+    }
+  }
+
+    Widget _collection(Map<String, dynamic> t, int index, bool connected, {Key? key}) {
     return Collection(
       key: key,
       id: _id,
@@ -347,8 +777,10 @@ class _StreamScreenState extends State<StreamScreen> {
       seeders: t['seeders'],
       maxRate: _maxRate,
       title: t['title'],
+      year: _resolvedYear,
       stream: _stream,
       background: _background,
+      logo: P.logo(p),
       serieID: _serieID,
       anime: _anime,
       serieName: _name,
@@ -356,6 +788,11 @@ class _StreamScreenState extends State<StreamScreen> {
       episode: _episode,
       connected: connected,
       onAlert: _alert,
+      auto: _isAuto,
+      onPlaySuccess: _handlePlaySuccess,
+      onPlayFailure: _handlePlayFailure,
+      autoProgress: _autoProgress,
+      isAutoTesting: _isAutoTesting,
     );
   }
 
@@ -371,15 +808,96 @@ class _StreamScreenState extends State<StreamScreen> {
             final connected = RemoteService.instance.connected;
             return ListView(
               children: [
-                const Text('COLLECTION', style: TextStyle(color: Colors.white, fontSize: 20)),
-                if (_bests != null) ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('COLLECTION', style: TextStyle(color: Colors.white, fontSize: 20)),
+                    TextButton.icon(
+                      onPressed: _isRefetching ? null : _getMoreQualities,
+                      icon: _isRefetching
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: UkoColors.yellow),
+                            )
+                          : const Icon(Icons.refresh, color: UkoColors.yellow, size: 18),
+                      label: Text(
+                        _isRefetching ? 'Fetching...' : 'Get New Quality',
+                        style: const TextStyle(color: UkoColors.yellow, fontSize: 13, fontWeight: FontWeight.bold),
+                      ),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        side: const BorderSide(color: UkoColors.yellow),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_isAuto && _isAutoTesting)
+                  Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF15151E),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: UkoColors.yellow.withValues(alpha: 0.6)),
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Testing stream sources...', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                            Text('$_autoProgress%', style: const TextStyle(color: UkoColors.yellow, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
+                          child: LinearProgressIndicator(
+                            value: (_autoProgress.clamp(0, 100)) / 100.0,
+                            minHeight: 8,
+                            backgroundColor: Colors.grey.shade800,
+                            valueColor: const AlwaysStoppedAnimation<Color>(UkoColors.yellow),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (_bests != null && play != null && play.isNotEmpty) ...[
                   const Text('Best Quality', style: TextStyle(color: UkoColors.yellow)),
-                  if (play != null && play.isNotEmpty)
-                    _collection(_bests!, 0, connected, key: ValueKey('best-${_bests!['token'] ?? '0'}')),
+                  _collection(_bests!, play.length, connected, key: ValueKey('best-${_bests!['token'] ?? '0'}')),
                   const Text('Other Qualities', style: TextStyle(color: UkoColors.yellow)),
                 ],
-                if (play != null && play.isNotEmpty)
-                  for (var i = 0; i < play.length; i++) _collection(play[i], i, connected, key: ValueKey('c-$i'))
+                if (_noMoviesFound)
+                  Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      children: [
+                        const Text('Not Accessible In Your Region', style: TextStyle(color: UkoColors.yellow, fontSize: 18)),
+                        const SizedBox(height: 12),
+                        TextButton.icon(
+                          onPressed: _isRefetching ? null : _getMoreQualities,
+                          icon: _isRefetching
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: UkoColors.yellow),
+                                )
+                              : const Icon(Icons.refresh, color: UkoColors.yellow, size: 18),
+                          label: Text(
+                            _isRefetching ? 'Fetching...' : 'Get New Quality',
+                            style: const TextStyle(color: UkoColors.yellow, fontSize: 14, fontWeight: FontWeight.bold),
+                          ),
+                          style: TextButton.styleFrom(
+                            side: const BorderSide(color: UkoColors.yellow),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else if (play != null && play.isNotEmpty)
+                  for (var i = 0; i < play.length; i++)
+                    _collection(play[i], i, connected, key: ValueKey('c-$i-${play[i]['token'] ?? ''}'))
                 else
                   SizedBox(
                     height: MediaQuery.of(context).size.height * 0.8,

@@ -9,6 +9,7 @@ import '../../routes.dart';
 import '../../services/graphql.dart';
 import '../../services/keys.dart';
 import '../../services/remote.dart';
+import '../../widgets/category_card.dart';
 import '../../widgets/common.dart';
 import '../../widgets/sweet_page.dart';
 import 'latest.dart';
@@ -31,8 +32,11 @@ const _configs = <String, _PlatformConfig>{
   'disney': _PlatformConfig(slug: 'disney', query: '&with_watch_providers=337&watch_region=US'),
   'anime': _PlatformConfig(slug: 'anime', query: '&with_genres=16&with_keywords=210024'),
   'hindu': _PlatformConfig(slug: 'hindu', query: '&with_original_language=hi'),
+  'hindi': _PlatformConfig(slug: 'hindu', query: '&with_original_language=hi'),
   'korean': _PlatformConfig(slug: 'korea', query: '&with_original_language=ko'),
+  'korea': _PlatformConfig(slug: 'korea', query: '&with_original_language=ko'),
   'china': _PlatformConfig(slug: 'china', query: '&with_original_language=zh'),
+  'chinese': _PlatformConfig(slug: 'china', query: '&with_original_language=zh'),
 };
 
 const _fetchMoviesQuery = r'''
@@ -158,18 +162,31 @@ class PlatformScreen extends StatefulWidget {
   final String platform;
 
   static String titleFor(String key) =>
-      const {'netflix': 'Netflix', 'disney': 'Disney', 'anime': 'Anime', 'hindu': 'Hindu', 'korean': 'Korean', 'china': 'China'}[key] ?? key;
+      const {
+        'netflix': 'Netflix',
+        'disney': 'Disney',
+        'anime': 'Anime',
+        'hindu': 'Hindu',
+        'hindi': 'Hindu',
+        'korean': 'Korean',
+        'korea': 'Korean',
+        'china': 'China',
+        'chinese': 'China',
+      }[key] ?? key;
 
   @override
   State<PlatformScreen> createState() => _PlatformScreenState();
 }
 
 class _PlatformScreenState extends State<PlatformScreen> {
+  late String _currentPlatform;
   List<Map<String, dynamic>> _movies = [];
 
-  _PlatformConfig get _cfg => _configs[widget.platform] ?? _configs['netflix']!;
+  _PlatformConfig get _cfg => _configs[_currentPlatform] ?? _configs['netflix']!;
   String get _movieIndex => '${_cfg.slug} movie';
   String get _tvIndex => '${_cfg.slug} tv';
+
+  static const _studios = ['anime', 'hindu', 'china', 'korean', 'eden', 'netflix', 'disney'];
 
   /// `temp_movies` entry for an index: TMDB api + RN `type`.
   ({String api, String type}) _temp(String index) =>
@@ -180,7 +197,34 @@ class _PlatformScreenState extends State<PlatformScreen> {
   @override
   void initState() {
     super.initState();
+    _currentPlatform = widget.platform;
     _initMoviesInit(runContent: [_movieIndex, _tvIndex], page: 1, adjustable: true);
+  }
+
+  @override
+  void didUpdateWidget(covariant PlatformScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.platform != widget.platform && widget.platform != _currentPlatform) {
+      _selectPlatform(widget.platform);
+    }
+  }
+
+  void _selectPlatform(String key) {
+    if (key == _currentPlatform) return;
+    setState(() {
+      _currentPlatform = key;
+      _movies = [];
+    });
+    _initMoviesInit(runContent: [_movieIndex, _tvIndex], page: 1, adjustable: true);
+    RemoteService.instance.route(TvPaths.platform(key, tv: false));
+  }
+
+  void _openStudio(String key) {
+    if (key == 'eden') {
+      Nav.push(context, Routes.edenMovies);
+      return;
+    }
+    _selectPlatform(key);
   }
 
   void _upsert(String index, Map<String, dynamic> fields) {
@@ -356,39 +400,71 @@ class _PlatformScreenState extends State<PlatformScreen> {
 
   void _open(Map<String, dynamic> item, bool isTv) {
     final id = item.idInt;
-    Nav.push(context, isTv ? Routes.tvId : Routes.moviesId, {'id': id});
-    RemoteService.instance.route(isTv ? TvPaths.tvId : TvPaths.moviesId, {'id': id});
+    Nav.push(context, isTv ? Routes.tvId : Routes.moviesId, {'id': id, 'auto': true});
+    RemoteService.instance.route(isTv ? TvPaths.tvId : TvPaths.moviesId, {'id': id, 'auto': true});
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_movies.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.only(top: 40),
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: Text('Loading...', style: TextStyle(color: Colors.white)),
+    final width = MediaQuery.of(context).size.width;
+    final itemWidth = width * 0.45;
+
+    Widget studioStrip = SizedBox(
+      height: 100 + 52,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(vertical: 26),
+        itemCount: _studios.length,
+        itemBuilder: (context, s) => Padding(
+          padding: EdgeInsets.only(left: width * 0.01),
+          child: CategoryCard(
+            item: _studios[s],
+            title: _studios[s] == 'china' ? 'chinese' : _studios[s],
+            width: itemWidth,
+            height: 100,
+            onTap: () => _openStudio(_studios[s]),
+          ),
         ),
+      ),
+    );
+
+    if (_movies.isEmpty) {
+      return ListView(
+        padding: const EdgeInsets.only(bottom: 32),
+        children: [
+          LatestCarousel(key: ValueKey('latest-$_currentPlatform'), api: _cfg.query, wireframe: _cfg.slug),
+          studioStrip,
+          const Padding(
+            padding: EdgeInsets.only(top: 40),
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: Text('Loading...', style: TextStyle(color: Colors.white)),
+            ),
+          ),
+        ],
       );
     }
     return ListView.builder(
       padding: const EdgeInsets.only(bottom: 32),
-      itemCount: _movies.length + 1,
+      itemCount: _movies.length + 2,
       itemBuilder: (context, i) {
         if (i == 0) {
-          return LatestCarousel(key: ValueKey('latest-${widget.platform}'), api: _cfg.query, wireframe: _cfg.slug);
+          return LatestCarousel(key: ValueKey('latest-$_currentPlatform'), api: _cfg.query, wireframe: _cfg.slug);
         }
-        final item = _movies[i - 1];
+        if (i == 1) {
+          return studioStrip;
+        }
+        final item = _movies[i - 2];
         final index = '${item['index'] ?? ''}';
         final isTv = _isTvIndex(index);
         final page = toNum(item['page']).toInt();
         return Column(
-          key: ValueKey('${widget.platform}-$index'),
+          key: ValueKey('$_currentPlatform-$index'),
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             SectionHeader(index.replaceFirst('_', ' ')),
             SweetPage(
-              key: ValueKey('${widget.platform}-page-$index'),
+              key: ValueKey('$_currentPlatform-page-$index'),
               page: page == 0 ? 1 : page,
               totalPages: toNum(item['total_pages']).toInt(),
               onPageChange: (newPage) => _initializeMovies(

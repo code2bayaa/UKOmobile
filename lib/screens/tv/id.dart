@@ -9,17 +9,19 @@ import '../../core/util.dart';
 import '../../routes.dart';
 import '../../services/graphql.dart';
 import '../../services/keys.dart';
+import '../../services/profile.dart';
 import '../../services/remote.dart';
 import '../../widgets/comments_section.dart';
 import '../../widgets/common.dart';
 import '../../widgets/picture.dart';
+import '../../widgets/play_phone_prompt.dart';
 import '../movies/detail_common.dart';
 
 /// Web serie.jsx FETCH_SEASON_ONE_QUERY, trimmed: season 1's episodes with their UKO copy (url).
 const String _seasonOneQuery = r'''
   query Season($id: Int!) {
     season(id: $id) {
-      episodes { episode_number id name season_number url { fileName week quality } }
+      episodes { episode_number id name season_number url { fileName week quality } player { type index token quality size stream } }
       id
       success
     }
@@ -69,7 +71,9 @@ const String _tvPayloadQuery = r'''
                     overview
                     popularity
                     poster_path
-                    production_companies { id logo_path name origin_country }
+                    producer_id
+                    producers_id
+                    production_companies { id producer_id logo_path name origin_country }
                     production_countries { iso_3166_1 name }
                     seasons { episode_count id name season_number vote_average }
                     spoken_languages { english_name iso_639_1 name }
@@ -106,6 +110,8 @@ const String _addTvMutation = r'''
             addTV(single:$single) {
                 success
                 message
+                producer_id
+                producers_id
             }
         }
     ''';
@@ -123,8 +129,11 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
 
   Map<String, dynamic>? _movie;
   String? _images;
+  String? _logo;
   Map<String, dynamic>? _credits;
   bool _playlist = false;
+  bool _layouts = false;
+  bool _needsPhone = false;
   bool _feedbackFor = false;
   // PRD #11: S1E1 when it has its own UKO copy - "start a reaction" shows only then (web serie.jsx reactionReady)
   Map<String, dynamic>? _reactionEpisode;
@@ -136,6 +145,18 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
   void initState() {
     super.initState();
     _oneRing();
+    _runPlayGate();
+  }
+
+  /// PRD #7 play gate (services/profile.dart): device in Africa / Australia / Brazil and, signed
+  /// in, a phone number from one of them.
+  Future<void> _runPlayGate() async {
+    final gate = await playGate();
+    if (!mounted) return;
+    setState(() {
+      _layouts = gate == PlayGate.allowed;
+      _needsPhone = gate == PlayGate.needsPhone;
+    });
   }
 
   // ---------------------------------------------------------------- data
@@ -187,13 +208,23 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
   Future<void> _imageRing(Map<String, dynamic>? payload) async {
     final k = KeyService.instance;
     String? path;
+    String? logo;
     if (payload != null && truthy(payload['success']) && payload['data'] is Map) {
-      path = (payload['data'] as Map)['path']?.toString();
+      final data = payload['data'] as Map;
+      path = data['path']?.toString();
+      logo = data['logo']?.toString();
     } else {
-      path = await freshImagePath(
+      final fresh = await freshImageAndLogo(
           movieDb: k.movieDb, apiKey: k.apiKey, kind: _kind, idStr: _idStr, idInt: _idInt);
+      path = fresh.path;
+      logo = fresh.logo;
     }
-    if (mounted) setState(() => _images = path);
+    if (mounted) {
+      setState(() {
+        _images = path;
+        if (truthy(logo)) _logo = logo;
+      });
+    }
   }
 
   static Map<String, dynamic> _normalizeCast(Map<String, dynamic> c) => {
@@ -255,7 +286,66 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
     if (season is! Map) return;
     final episode = asMapList(season['episodes']).where((e) => toNum(e['episode_number']) == 1).firstOrNull;
     final url = episode?['url'];
-    if (url is Map && truthy(url['fileName']) && mounted) setState(() => _reactionEpisode = episode);
+    final player = episode?['player'];
+    final hasUrl = url is Map && truthy(url['fileName']);
+    final hasPlayer = player is Map && truthy(player['token']);
+    if ((hasUrl || hasPlayer) && mounted) setState(() => _reactionEpisode = episode);
+  }
+
+  /// Web serie.jsx openPlay: plays Season 1 Episode 1.
+  Future<void> _openPlay() async {
+    final movie = _movie;
+    if (movie == null) return;
+    final seasons = asMapList(movie['seasons']);
+    final one = seasons.where((s) => toNum(s['season_number']) == 1).firstOrNull ?? seasons.firstOrNull;
+    if (one == null) {
+      showUkoSnack(context, 'error', 'episodes for this serie are not available yet');
+      return;
+    }
+
+    Map<String, dynamic>? episodeOne = _reactionEpisode;
+    if (episodeOne == null && truthy(one['id'])) {
+      final data = await Gql.query(_seasonOneQuery, {'id': toNum(one['id']).toInt()}, fetchPolicy: FetchPolicy.noCache);
+      final season = data?['season'];
+      if (season is Map) {
+        episodeOne = asMapList(season['episodes']).where((e) => toNum(e['episode_number']) == 1).firstOrNull ??
+            asMapList(season['episodes']).firstOrNull;
+      }
+    }
+
+    if (episodeOne == null) {
+      final k = KeyService.instance;
+      await k.ready;
+      final seasonNum = toNum(one['season_number'] ?? 1).toInt();
+      final json = await Http.getJson('${k.movieDb}tv/$_idStr/season/$seasonNum?api_key=${k.apiKey}');
+      if (json is Map) {
+        episodeOne = asMapList(json['episodes']).where((e) => toNum(e['episode_number']) == 1).firstOrNull ??
+            asMapList(json['episodes']).firstOrNull;
+      }
+    }
+
+    if (episodeOne == null) {
+      showUkoSnack(context, 'error', 'episodes for this serie are not available yet');
+      return;
+    }
+
+    _navRoute(
+      Routes.tvEpisode,
+      {
+        'stream': 'series',
+        'id': movie['id'],
+        'episodeID': episodeOne['id'],
+        'season': episodeOne['season_number'] ?? one['season_number'] ?? 1,
+        'episode': episodeOne['episode_number'] ?? 1,
+        'name': movie['name'],
+        'background': _images,
+        if (truthy(_logo)) 'logo': _logo,
+        'anime': isAnime(movie),
+        'auto': true,
+        'startPlay': true,
+      },
+      tvPath: TvPaths.tvEpisode,
+    );
   }
 
   /// Opens S1E1, which goes straight on to the player with the reaction set-up (episode.dart startReaction)
@@ -272,8 +362,10 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
         'episode': 1,
         'name': movie['name'],
         'background': _images,
+        if (truthy(_logo)) 'logo': _logo,
         'anime': isAnime(movie),
         'startReaction': true,
+        'auto': true,
       },
       tvPath: TvPaths.tvEpisode,
     );
@@ -289,7 +381,9 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
         'season': season['season_number'],
         'name': movie['name'],
         'background': _images,
+        if (truthy(_logo)) 'logo': _logo,
         'anime': isAnime(movie),
+        'auto': true,
       },
       tvPath: TvPaths.tvSeason,
     );
@@ -460,6 +554,13 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
             alignment: WrapAlignment.spaceBetween,
             runSpacing: 4,
             children: [
+              if (_layouts)
+                SizedBox(
+                  width: btnW,
+                  child: PillButton(label: ' play', filled: true, icon: Icons.play_arrow, onTap: _openPlay),
+                )
+              else if (_needsPhone)
+                PlayPhonePrompt(width: btnW, onReturn: _runPlayGate),
               SizedBox(
                 width: btnW,
                 child: PillButton(
@@ -472,7 +573,7 @@ class _TvDetailScreenState extends State<TvDetailScreen> {
                 SizedBox(
                   width: btnW,
                   child: PillButton(
-                    label: ' start a reaction',
+                    label: ' start a watch party',
                     icon: Icons.groups,
                     onTap: () => _startReaction(movie),
                   ),

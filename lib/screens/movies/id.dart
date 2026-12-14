@@ -1,4 +1,5 @@
 // Port of mobile/app/(tabs)/movies/id.tsx
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../core/env.dart';
@@ -16,6 +17,7 @@ import '../../widgets/comments_section.dart';
 import '../../widgets/common.dart';
 import '../../widgets/picture.dart';
 import '../../widgets/play_phone_prompt.dart';
+import '../video/now_store.dart';
 import 'detail_common.dart';
 import '../../widgets/no_credits.dart';
 
@@ -32,6 +34,7 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
 
   Map<String, dynamic>? _movie;
   String? _images;
+  String? _logo;
   Map<String, dynamic>? _credits;
   bool _playlist = false;
   List<Map<String, dynamic>> _generateGenre = [];
@@ -135,13 +138,23 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
   Future<void> _imageRing(Map<String, dynamic>? payload) async {
     final k = KeyService.instance;
     String? path;
+    String? logo;
     if (payload != null && truthy(payload['success']) && payload['data'] is Map) {
-      path = (payload['data'] as Map)['path']?.toString();
+      final data = payload['data'] as Map;
+      path = data['path']?.toString();
+      logo = data['logo']?.toString();
     } else {
-      path = await freshImagePath(
+      final fresh = await freshImageAndLogo(
           movieDb: k.movieDb, apiKey: k.apiKey, kind: _kind, idStr: _idStr, idInt: _idInt);
+      path = fresh.path;
+      logo = fresh.logo;
     }
-    if (mounted) setState(() => _images = path);
+    if (mounted) {
+      setState(() {
+        _images = path;
+        if (truthy(logo)) _logo = logo;
+      });
+    }
   }
 
   Future<void> _creditRing(Map<String, dynamic>? payload) async {
@@ -197,11 +210,13 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
       'id': m['id'],
       'name': or([m['title'], m['original_title']]),
       'background': _images,
+      if (truthy(_logo)) 'logo': _logo,
       if (dash != null) 'dash': dash,
       'anime': isAnime(m),
       'date': m['release_date'],
       'year': release.length >= 4 ? release.substring(0, 4) : release,
       'imdbId': m['imdb_id'],
+      'auto': true,
     };
   }
 
@@ -216,9 +231,67 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
   Future<void> _openPlay({bool reaction = false}) async {
     final movie = _movie;
     if (movie == null) return;
-    if (reaction && !truthy(movie['url'])) return showUkoSnack(context, 'error', "Reactions need a UKO copy - this title only plays from an outside stream");
+    final hasPlayer = movie['player'] is Map && truthy((movie['player'] as Map)['token']);
+    if (reaction && !truthy(movie['url']) && !hasPlayer) return showUkoSnack(context, 'error', "Watch parties need a UKO copy - this title only plays from an outside stream");
     if (truthy(movie['url'])) {
       await _goToSpeed(movie, reaction: reaction);
+    } else if (hasPlayer) {
+      final player = movie['player'] as Map;
+      final release = '${movie['release_date'] ?? ''}';
+      unawaited(storeForPlayer(
+        player: player,
+        url: movie['url'],
+        id: movie['id'],
+        anime: isAnime(movie),
+        stream: 'movie',
+        name: or([movie['title'], movie['original_title']]),
+        imdbId: movie['imdb_id'],
+        year: release.length >= 4 ? release.substring(0, 4) : release,
+        date: movie['release_date'],
+      ));
+      final res = await Http.postJson(Api.play, {
+        'token': player['token'],
+        'id': movie['id'],
+        'index': player['index'],
+        'quality': player['quality'],
+        'stream': player['stream'],
+        'size': player['size'],
+      });
+      if (!mounted) return;
+      if (res is Map && truthy(res['status'])) {
+        final release = '${movie['release_date'] ?? ''}';
+        final playState = {
+          'id': movie['id'],
+          'index': player['index'],
+          'type': player['type'],
+          'background': _images,
+          if (truthy(_logo)) 'logo': _logo,
+          'player': {
+            'index': player['index'],
+            'type': player['type'] ?? 'movie',
+            'id': movie['id'],
+            'token': player['token'],
+            'quality': player['quality'],
+            'size': player['size'],
+            'stream': 'movie',
+            'mode': 'movie',
+          },
+          'year': release.length >= 4 ? release.substring(0, 4) : release,
+          'date': movie['release_date'],
+          'imdbId': movie['imdb_id'],
+          'anime': isAnime(movie),
+          'serie_name': or([movie['title'], movie['original_title']]),
+          'token': player['token'],
+          'quality': player['quality'],
+          'size': player['size'],
+          'stream': player['stream'] ?? 'movie',
+          'url': res['url'],
+          if (reaction) 'startParty': true,
+        };
+        _navRoute(Routes.videoPlay, playState, tvPath: TvPaths.third);
+        return;
+      }
+      _navRoute(Routes.videoStream, _playState(), tvPath: TvPaths.videoStream);
     } else {
       _navRoute(Routes.videoStream, _playState(), tvPath: TvPaths.videoStream);
     }
@@ -232,6 +305,7 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
     }
     var hasCredits = false;
     var hasPaid = false;
+    var rentElapsed = false;
     final email = await Prefs.user;
 
     // RN used NEXT_PUBLIC_* env vars (undefined in Expo) + cookie auth here;
@@ -244,7 +318,7 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
         hasPaid = true;
         showUkoSnack(context, 'success', 'rent paid ${paid['message']}');
       } else if (paid['message'] == 'day for movie credits ended') {
-        showUkoSnack(context, 'error', 'rent elapsed ${paid['message']}');
+        rentElapsed = true;
       }
     }
 
@@ -257,10 +331,25 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
 
     if (!hasCredits && !hasPaid) {
       if (await promptGuestSignUp(context) || !mounted) return;
-      showUkoSnack(context, 'error', 'NO CREDITS add more credits');
+      showUkoSnack(
+        context,
+        'error',
+        rentElapsed
+            ? 'NO CREDITS — previous 1-day rental elapsed, add more credits'
+            : 'NO CREDITS add more credits',
+      );
       return;
     }
-    _navRoute(Routes.videoSpeed, {..._playState(dash: url.containsKey('dash')), if (reaction) 'startParty': true},
+    if (rentElapsed && !hasPaid) {
+      showUkoSnack(context, 'info', 'Rent elapsed — re-renting with 50 credits...');
+    }
+    _navRoute(
+        Routes.videoSpeed,
+        {
+          ..._playState(dash: url.containsKey('dash')),
+          if (truthy(url['fileName'])) 'url_path': url['fileName'],
+          if (reaction) 'startParty': true,
+        },
         tvPath: TvPaths.videoSpeed);
   }
 
@@ -423,11 +512,11 @@ class _MovieDetailScreenState extends State<MovieDetailScreen> {
                 )
               else if (_needsPhone)
                 PlayPhonePrompt(width: btnW, onReturn: _runPlayGate),
-              // PRD #11: reactions only on titles with their own UKO copy (movie.url), as web movie.jsx
-              if (_layouts && truthy(movie['url']))
+              // PRD #11: reactions on titles with a UKO copy (movie.url) or mkv slow stream (movie.player)
+              if (_layouts && (truthy(movie['url']) || (movie['player'] is Map && truthy((movie['player'] as Map)['token']))))
                 SizedBox(
                   width: btnW,
-                  child: PillButton(label: ' start a reaction', icon: Icons.groups, onTap: () => _openPlay(reaction: true)),
+                  child: PillButton(label: ' start a watch party', icon: Icons.groups, onTap: () => _openPlay(reaction: true)),
                 ),
               SizedBox(
                 width: btnW,

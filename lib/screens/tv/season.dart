@@ -7,8 +7,10 @@ import '../../core/util.dart';
 import '../../routes.dart';
 import '../../services/graphql.dart';
 import '../../services/keys.dart';
+import '../../services/profile.dart';
 import '../../services/remote.dart';
 import '../../widgets/common.dart';
+import '../../widgets/play_phone_prompt.dart';
 import 'season_episode_parts.dart';
 
 const String _fetchSeasonQuery = r'''
@@ -32,6 +34,8 @@ const String _fetchSeasonQuery = r'''
                     season_number,
                     show_id
                     still_path
+                    url { fileName week quality }
+                    player { type index token quality size stream }
                     vote_average
                     vote_count
 
@@ -134,6 +138,8 @@ class _SeasonScreenState extends State<SeasonScreen> {
   Map<String, dynamic>? _serie;
   String? _images;
   Map<String, dynamic>? _credits;
+  bool _layouts = false;
+  bool _needsPhone = false;
 
   Map<String, dynamic> get _p => widget.params;
   dynamic get _id => _p['id'];
@@ -149,6 +155,56 @@ class _SeasonScreenState extends State<SeasonScreen> {
     _graphImages();
     _fetchTV();
     _fetchCredits();
+    _runPlayGate();
+  }
+
+  /// PRD #7 play gate (services/profile.dart): device in Africa / Australia / Brazil and, signed
+  /// in, a phone number from one of them.
+  Future<void> _runPlayGate() async {
+    final gate = await playGate();
+    if (!mounted) return;
+    setState(() {
+      _layouts = gate == PlayGate.allowed;
+      _needsPhone = gate == PlayGate.needsPhone;
+    });
+  }
+
+  bool _hasUkoCopy(Map<String, dynamic>? ep) {
+    if (ep == null) return false;
+    final url = ep['url'];
+    final pl = ep['player'];
+    final hasUrl = (url is Map && truthy(url['fileName'])) || (url is String && truthy(url));
+    final hasPlayer = pl is Map && truthy(pl['token']);
+    return hasUrl || hasPlayer;
+  }
+
+  /// Web season.jsx openPlay: plays episode 1 of this season.
+  void _openPlay({bool reaction = false}) {
+    final episodes = asMapList(_serie?['episodes']);
+    final episodeOne = episodes.where((e) => toNum(e['episode_number']) == 1).firstOrNull ?? episodes.firstOrNull;
+    if (episodeOne == null) {
+      showUkoSnack(context, 'error', 'No episodes available');
+      return;
+    }
+    if (reaction && !_hasUkoCopy(episodeOne)) {
+      showUkoSnack(context, 'error', 'Watch parties need a UKO copy - this title only plays from an outside stream');
+      return;
+    }
+    _navRoute(
+      Routes.tvEpisode,
+      {
+        'stream': 'series',
+        'id': _id,
+        'episodeID': episodeOne['id'],
+        'season': episodeOne['season_number'] ?? _serie?['season_number'] ?? _season,
+        'episode': episodeOne['episode_number'] ?? 1,
+        'name': _serieName,
+        'background': _images ?? _background,
+        'anime': _anime,
+        'auto': true,
+        if (reaction) 'startReaction': true else 'startPlay': true,
+      },
+    );
   }
 
   // ---------------------------------------------------------------- images
@@ -340,6 +396,7 @@ class _SeasonScreenState extends State<SeasonScreen> {
             'name': _serieName,
             'background': _images,
             'anime': _anime,
+            'auto': true,
           }),
           child: Container(
             constraints: BoxConstraints(minWidth: itemWidth * 0.6, minHeight: 80),
@@ -383,6 +440,28 @@ class _SeasonScreenState extends State<SeasonScreen> {
         OverviewText(serie['overview']),
       ],
       buttons: [
+        if (_layouts)
+          PillButton(
+            label: ' play',
+            filled: true,
+            icon: Icons.play_arrow,
+            onTap: _openPlay,
+          )
+        else if (_needsPhone)
+          PlayPhonePrompt(
+            width: (MediaQuery.of(context).size.width - 8) * 0.49,
+            onReturn: _runPlayGate,
+          ),
+        if (_layouts &&
+            _hasUkoCopy(
+              asMapList(serie['episodes']).where((e) => toNum(e['episode_number']) == 1).firstOrNull ??
+                  asMapList(serie['episodes']).firstOrNull,
+            ))
+          PillButton(
+            label: ' start a watch party',
+            icon: Icons.groups,
+            onTap: () => _openPlay(reaction: true),
+          ),
         PillButton(
           label: 'trailers',
           onTap: () => _navRoute(Routes.tvTrailer, {

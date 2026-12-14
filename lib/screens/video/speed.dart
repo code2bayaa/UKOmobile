@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../../core/entry.dart';
 import '../../core/env.dart';
 import '../../core/http.dart';
 import '../../core/theme.dart';
@@ -20,10 +21,22 @@ import '../../services/party.dart';
 import '../../services/remote.dart';
 import '../../services/sockets.dart';
 import '../../widgets/common.dart';
+import '../../widgets/eden_image.dart';
+import '../../widgets/picture.dart';
+import '../movies/detail_common.dart' show pickBestImagePath, pickBestLogoPath;
 import '../offline/file_system.dart';
 import '../offline/player_time.dart';
-import 'player_shared.dart' show paidWithOf;
+import 'player_shared.dart'
+    show
+        ActivePlayerHandle,
+        ActivePlayerRegistry,
+        PlayerAudioTrackButton,
+        paidWithOf,
+        selectableAudioTracks,
+        showAudioTrackPicker,
+        togglePlayerAudioTrack;
 import '../party/party_panel.dart';
+import '../tv/season_episode_parts.dart' show kAddImageMutation, kFetchImageQuery;
 
 const String _insertMovieMutation = r'''
           mutation AddMovie(
@@ -139,6 +152,7 @@ const String _fetchCombinedQuery = r'''
                         data {
                             id
                             path
+                            logo
                         }
                         meta_data {
                             type
@@ -265,11 +279,27 @@ class SpeedPlayerScreen extends StatefulWidget {
 }
 
 class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
-  late final Player _player = Player();
-  late final VideoController _controller = VideoController(_player);
+  late final Player _player = Player(
+    configuration: const PlayerConfiguration(
+      bufferSize: 64 * 1024 * 1024,
+    ),
+  );
+  late final VideoController _controller = VideoController(
+    _player,
+    configuration: const VideoControllerConfiguration(
+      enableHardwareAcceleration: true,
+    ),
+  );
   final List<StreamSubscription<dynamic>> _subs = [];
   final List<void Function()> _remoteUnsubs = [];
   Timer? _hideTimer;
+  Object? _activePlayerToken;
+  ModalRoute<dynamic>? _route;
+  bool _resourcesCleaned = false;
+  bool _playerDisposed = false;
+  int _lastPositionUiUpdateMs = 0;
+  int _lastManualHideMs = 0;
+  static const Duration _idleDuration = Duration(minutes: 5);
 
   // ---- RN state ----
   List<Map<String, dynamic>> _tv = []; // [{season_number, episodes}]
@@ -280,29 +310,52 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
   bool _caption = true;
   bool _mute = false;
   bool _seeking = false;
+  double? _seekTargetSeconds;
+  int _seekGuardUntilMs = 0;
   bool _controlsVisible = false;
   bool _liked = false;
   int _views = 1000;
   bool _download = false;
   int _progress = 0;
+  // ignore: non_constant_identifier_names
+  String? URLPATH;
   int _subtitleProgress = 0;
   List<String> _subFiles = [];
+  int _selectedSubIndex = 0;
+  List<AudioTrack> _audioTracks = const [];
+  AudioTrack? _currentAudioTrack;
+  int _seasonsToShow = 4;
+  String? _logoPath;
   bool _isLoadingVideo = true;
   bool _opened = false;
+  bool _hasUpdatedPlayer = false;
   // ---- watch party (movies PRD #11): services/party.dart + screens/party/party_panel.dart ----
   PartyRoom? _party;
   // in a party only the host plays, pauses, seeks or stops (services/party.dart also reverts a guest's player)
   bool get _guestLocked => _party != null && _party!.role != null && !_party!.isHost;
   bool _refuseGuest() {
     if (!_guestLocked) return false;
-    showUkoSnack(context, 'Reaction', 'Only the host can play, pause or seek');
+    showUkoSnack(context, 'Watch party', 'Only the host can play, pause or seek');
     return true;
   }
   bool _partyPanel = true;
+  bool _tvViewing = false;
+  bool _creatingParty = false;
 
   // RN never sets this to true (the subtitle HEAD check is commented out), so
   // offline downloads never include the subtitle. Kept identical.
-  final bool _subtitleReady = false;
+  bool _subtitleReady = false;
+
+  bool get _isTv =>
+      truthy(_season) ||
+      truthy(_episode) ||
+      truthy(_serieID) ||
+      _p['stream'] == 'tv' ||
+      _p['stream'] == 'series' ||
+      _p['stream'] == 'season' ||
+      _p['stream'] == 'episode' ||
+      _p['type'] == 'tv' ||
+      _p['type'] == 'episode';
 
   // ---- params (expo-router params are strings; keep them as strings so the
   // JSON bodies are byte-identical to RN) ----
@@ -319,9 +372,10 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
   String? get _date => P.str(_p, 'date');
   String? get _year => P.str(_p, 'year');
   String? get _imdbId => P.str(_p, 'imdbId');
+  String? get _urlPathParam => P.str(_p, 'url_path');
 
-  String get _videoSource => '${Api.speedPlay}/${js(_id)}';
-  String get _subtitleUrl => '${Api.speedSubtitles}/${js(_id)}';
+  String get _cleanUrlPath => (URLPATH ?? '').replaceAll('/', '-');
+  String get _videoSource => withMediaAccessKey('${Api.speedPlay}/$_cleanUrlPath');
 
   late final List<dynamic>? _seasonsArr = _parseMaybeArray(_p['seasons']);
   late final List<dynamic>? _episodesArr = _parseMaybeArray(_p['episodes']);
@@ -329,6 +383,9 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
   @override
   void initState() {
     super.initState();
+    _activePlayerToken = ActivePlayerRegistry.instance.register(
+      ActivePlayerHandle(stopAndClose: _stopAndClose),
+    );
     SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
     SocketsService.instance.socketConnect();
 
@@ -343,7 +400,11 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
     _remoteUnsubs.add(RemoteService.instance.onPlayerEvent('SLIDE', (value) {
       if (!mounted || _guestLocked) return;
       final v = toNum(value).toDouble();
-      setState(() => _currentTime = v);
+      setState(() {
+        _currentTime = v;
+        _seekTargetSeconds = v;
+      });
+      _seekGuardUntilMs = DateTime.now().millisecondsSinceEpoch + 1500;
       _player.seek(Duration(milliseconds: (v * 1000).round()));
     }));
 
@@ -351,17 +412,57 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
     _subs.addAll([
       st.duration.listen((d) {
         if (mounted) setState(() => _duration = d.inMilliseconds / 1000);
+        if (d > Duration.zero) _handleCanPlay();
+      }),
+      st.tracks.listen((tracks) {
+        final audio = selectableAudioTracks(tracks.audio);
+        if (mounted && audio.length != _audioTracks.length) {
+          setState(() => _audioTracks = audio);
+        } else {
+          _audioTracks = audio;
+        }
+        if (tracks.video.isNotEmpty || tracks.audio.isNotEmpty) {
+          _handleCanPlay();
+        }
+      }),
+      st.track.listen((track) {
+        if (mounted && _currentAudioTrack?.id != track.audio.id) {
+          setState(() => _currentAudioTrack = track.audio);
+        }
       }),
       st.position.listen((p) {
-        if (!_seeking && mounted) setState(() => _currentTime = p.inMilliseconds / 1000);
+        if (_seeking || !mounted) return;
+        final curSec = p.inMilliseconds / 1000;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (_seekTargetSeconds != null) {
+          if ((curSec - _seekTargetSeconds!).abs() <= 1.5 || now >= _seekGuardUntilMs) {
+            _seekTargetSeconds = null;
+          } else {
+            return;
+          }
+        }
+        _currentTime = curSec;
+        if (_controlsVisible) {
+          if (now - _lastPositionUiUpdateMs >= 250) {
+            _lastPositionUiUpdateMs = now;
+            setState(() {});
+          }
+        }
       }),
       st.buffering.listen((b) {
         // onBuffer: setIsLoadingVideo(isBuffering)
         if (mounted && _opened) setState(() => _isLoadingVideo = b);
+        if (!b && _player.state.duration > Duration.zero) _handleCanPlay();
       }),
       st.playing.listen((playing) {
-        if (playing && _isLoadingVideo && !_player.state.buffering && mounted) {
-          setState(() => _isLoadingVideo = false);
+        if (mounted && _guestLocked && _paused != !playing) {
+          setState(() => _paused = !playing);
+        }
+        if (playing) {
+          _handleCanPlay();
+          if (_isLoadingVideo && !_player.state.buffering && mounted) {
+            setState(() => _isLoadingVideo = false);
+          }
         }
       }),
       st.error.listen((e) {
@@ -370,15 +471,26 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
       }),
     ]);
 
-    _openVideo();
+    _logoPath = P.logo(_p);
+    final passedUrlPath = _urlPathParam;
+    if (truthy(passedUrlPath)) {
+      URLPATH = passedUrlPath;
+      _openVideo();
+    } else {
+      _fetchUrlPath();
+    }
     _getSubtitles();
     _processPayment();
     _insertViews();
-    if (truthy(_season)) _oneRing();
+    if (truthy(_season)) {
+      _oneRing();
+    } else if (!truthy(_p['eden'])) {
+      _fetchMovieLogoIfNeeded();
+    }
     // a guest arrives here from screens/party/join_party.dart with the party's code
     final partyCode = P.str(_p, 'party');
     if (partyCode != null && partyCode.isNotEmpty) {
-      _startParty(partyCode);
+      _startParty(partyCode, asRole: P.str(_p, 'partyRole') ?? 'member');
     } else if (P.boolOf(_p, 'startParty')) {
       // opened from a detail screen's "start a reaction": show the set-up straight away
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -388,72 +500,171 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
   }
 
   @override
-  void dispose() {
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route ??= ModalRoute.of(context);
+  }
+
+  void _cleanupPlayerResources() {
+    if (_resourcesCleaned) return;
+    _resourcesCleaned = true;
+    ActivePlayerRegistry.instance.unregister(_activePlayerToken);
+    _activePlayerToken = null;
     _hideTimer?.cancel();
     for (final u in _remoteUnsubs) {
       u();
     }
+    _remoteUnsubs.clear();
     for (final s in _subs) {
       s.cancel();
     }
+    _subs.clear();
     _party?.dispose();
-    _player.dispose();
+    _party = null;
+    unawaited(_player.stop().catchError((_) {}));
+  }
+
+  void _stopAndClose() {
+    _cleanupPlayerResources();
+    final route = _route;
+    if (route != null && route.isActive && route.navigator != null) {
+      route.navigator!.removeRoute(route);
+    }
+  }
+
+  @override
+  void dispose() {
+    _cleanupPlayerResources();
+    if (!_playerDisposed) {
+      _playerDisposed = true;
+      _player.dispose();
+    }
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     super.dispose();
   }
 
   // ---------------------------------------------------------------- watch party
 
-  void _startParty(String code) {
+  void _startParty(String code, {String? asRole}) {
     _party?.dispose();
-    final room = PartyRoom(code)..attachPlayer(_player);
+    final room = PartyRoom(code, initialRole: asRole)..attachPlayer(_player);
+    final tv = RemoteService.instance.connected;
     setState(() {
       _party = room;
       _partyPanel = true;
+      _tvViewing = tv;
     });
+    if (tv) _player.setVolume(0);
     room.start();
+    if (tv) {
+      RemoteService.instance.route(TvPaths.party, {'code': code});
+    }
+  }
+
+  void _handleCanPlay() {
+    // Don't hide spinner here — wait for actual "playing"
+    _updatePlayer();
+  }
+
+  Future<void> _updatePlayer() async {
+    if (_hasUpdatedPlayer) return;
+    _hasUpdatedPlayer = true;
+
+    final pObj = _p['player'] is Map ? Map<String, dynamic>.from(_p['player'] as Map) : null;
+    final isTv = truthy(_season) ||
+        truthy(_serieID) ||
+        _p['stream'] == 'tv' ||
+        _p['stream'] == 'episode' ||
+        pObj?['mode'] == 'tv' ||
+        pObj?['stream'] == 'tv';
+    final streamMode = isTv ? 'tv' : 'movie';
+    final playerData = {
+      'index': _index ?? pObj?['index'] ?? 0,
+      'type': _type ?? pObj?['type'] ?? 'movie',
+      'id': _id ?? pObj?['id'],
+      'token': _p['token'] ?? pObj?['token'],
+      'quality': _p['quality'] ?? pObj?['quality'],
+      'size': _p['size'] ?? pObj?['size'],
+      'stream': _p['stream'] ?? pObj?['stream'] ?? streamMode,
+      'mode': _p['mode'] ?? pObj?['mode'] ?? streamMode,
+    };
+
+    final url = Api.updatePlayer;
+    if (url.isEmpty) return;
+
+    if (!truthy(playerData['token']) || !truthy(playerData['quality'])) {
+      debugPrint(
+        'updatePlayer skipped: token or quality missing '
+        '(token: ${playerData['token']}, quality: ${playerData['quality']})',
+      );
+      return;
+    }
+
+    try {
+      await Http.postJson(url, {
+        'id': playerData['id'],
+        'player': playerData,
+      });
+    } catch (e) {
+      debugPrint('updatePlayer error: $e');
+    }
   }
 
   void _leaveParty() {
     final room = _party;
-    setState(() => _party = null);
+    setState(() {
+      _party = null;
+      _tvViewing = false;
+    });
+    _player.setVolume(_mute ? 0 : 100);
     room?.dispose();
   }
 
   /// What a guest's app needs to open this same title (the user service whitelists it).
   Map<String, dynamic> get _partyLaunch => {
         for (final k in ['id', 'type', 'stream', 'name', 'serie_name', 'serieID', 'season', 'episode', 'anime', 'date',
-          'year', 'imdbId', 'eden', 'eden_series', 'background'])
+          'year', 'imdbId', 'eden', 'eden_series', 'background', 'url'])
           if (_p[k] != null && '${_p[k]}' != 'null') k: _p[k],
+        if (truthy(_logoPath ?? P.logo(_p))) 'logo': _logoPath ?? P.logo(_p),
+        if (truthy(URLPATH ?? _urlPathParam)) 'url_path': URLPATH ?? _urlPathParam,
         'content': truthy(_season) ? 'tv' : 'movie',
         if (truthy(_serieID)) 'series': _serieID,
       };
 
   Future<void> _createParty() async {
-    final feeText = TextEditingController(text: '0');
-    var listed = true; // public by default: shown on the Reactions screen
+    if (_creatingParty) return;
+    var feeInput = '0';
+    var listed = true; // public by default: shown on the Watch Parties screen
+    String? feeError;
     final choice = await showDialog<({int fee, bool listed})>(
       context: context,
       builder: (c) => StatefulBuilder(
         builder: (c, setDialog) => AlertDialog(
-          title: const Text('Start a reaction'),
+          title: const Text('Start a watch party'),
           content: SingleChildScrollView(
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               const Text(
-                  'Up to 10 people watch this in sync, with camera, mic and chat. Everyone pays the normal play charge. '
-                  'You can also charge guests a fee - you get 60%, UKO keeps 40%. Fees paid with bought or ad credits reach your profile wallet as money you can withdraw to M-PESA; fees paid with free credits come to you as credits.',
+                  'Up to 10 people watch this in sync, with camera, mic and chat. Everyone pays the normal play charge plus 200 credits to UKO on join. '
+                  'You can also charge guests a fee - you get 80% (4:1), UKO keeps 20%. Fees paid with bought or ad credits reach your profile wallet as money you can withdraw to M-PESA; fees paid with free credits come to you as credits.',
                   style: TextStyle(fontSize: 13)),
-              TextField(
-                controller: feeText,
+              TextFormField(
+                initialValue: feeInput,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Fee to join, in credits (0 = free)'),
+                onChanged: (v) {
+                  feeInput = v;
+                  if (feeError != null) setDialog(() => feeError = null);
+                },
+                decoration: InputDecoration(
+                  labelText: 'Fee to join, in credits (0 = free)',
+                  errorText: feeError,
+                ),
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 value: listed,
                 onChanged: (v) => setDialog(() => listed = v),
                 title: const Text('Public', style: TextStyle(fontSize: 14)),
-                subtitle: const Text('List it on Reactions so anyone can find and join', style: TextStyle(fontSize: 12)),
+                subtitle: const Text('List it on Watch Parties so anyone can find and join', style: TextStyle(fontSize: 12)),
               ),
             ]),
           ),
@@ -461,34 +672,87 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
             TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
             TextButton(
               onPressed: () {
-                final v = int.tryParse(feeText.text.trim());
-                if (v != null && v >= 0 && v <= 1000) Navigator.pop(c, (fee: v, listed: listed));
+                final trimmed = feeInput.trim();
+                final v = trimmed.isEmpty ? 0 : int.tryParse(trimmed);
+                if (v == null || v < 0 || v > 1000) {
+                  setDialog(() => feeError = 'Enter a whole number from 0 to 1000');
+                  return;
+                }
+                Navigator.pop(c, (fee: v, listed: listed));
               },
-              child: const Text('Start reaction'),
+              child: const Text('Start watch party'),
             ),
           ],
         ),
       ),
     );
-    feeText.dispose();
     if (choice == null || !mounted) return;
-    final created = await PartyApi.post('create', {'launch': _partyLaunch, 'fee': choice.fee, 'listed': choice.listed});
-    if (!mounted) return;
-    if (created['status'] != true) {
-      showUkoAlert(context, 'Reaction', '${created['message'] ?? 'Could not start the reaction'}');
-      return;
+    _creatingParty = true;
+    try {
+      final created = await PartyApi.post('create', {'launch': _partyLaunch, 'fee': choice.fee, 'listed': choice.listed});
+      if (!mounted) return;
+      if (created['status'] != true) {
+        showUkoAlert(context, 'Watch party', '${created['message'] ?? 'Could not start the watch party'}');
+        return;
+      }
+      final code = '${(created['party'] as Map)['code']}';
+      _startParty(code, asRole: 'host');
+      showUkoAlert(context, 'Watch party started',
+          'Share the code $code${choice.listed ? ' - it is also listed on Watch Parties' : ''}. Friends join from the menu: watch parties.');
+    } catch (e) {
+      if (mounted) showUkoAlert(context, 'Watch party', 'Could not start the watch party: $e');
+    } finally {
+      _creatingParty = false;
     }
-    final code = '${(created['party'] as Map)['code']}';
-    _startParty(code);
-    showUkoAlert(context, 'Reaction started',
-        'Share the code $code${choice.listed ? ' - it is also listed on Reactions' : ''}. Friends join from the menu: reactions.');
   }
 
   // ---------------------------------------------------------------- player
 
-  Future<void> _openVideo() async {
+  Future<void> _fetchUrlPath() async {
     try {
-      await _player.open(Media(_videoSource), play: !_paused);
+      final fetched = await Gql.query(_fetchMovieQuery, {'id': _id});
+      final single = fetched?['single'];
+      final url = single is Map ? single['url'] : null;
+      final fileName = url is Map ? url['fileName']?.toString() : null;
+      if (truthy(fileName)) {
+        if (mounted) setState(() => URLPATH = fileName);
+        await _openVideo();
+      }
+    } catch (e) {
+      debugPrint('$e error');
+      if (mounted) setState(() => _isLoadingVideo = false);
+    }
+  }
+
+  Future<void> _configureNativeMpv() async {
+    final dynamic platform = _player.platform;
+    if (platform == null) return;
+    const props = <String, String>{
+      'hwdec': 'auto-safe',
+      'network-timeout': '60',
+      'force-seekable': 'yes',
+      'hr-seek': 'yes',
+      'demuxer-seekable-cache': 'yes',
+      'demuxer-max-bytes': '67108864',
+      'demuxer-max-back-bytes': '33554432',
+      'stream-lavf-o': 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+    };
+    for (final entry in props.entries) {
+      try {
+        await platform.setProperty(entry.key, entry.value);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _openVideo() async {
+    if (!truthy(URLPATH)) return;
+    try {
+      await _configureNativeMpv();
+      final url = _videoSource;
+      await _player.open(
+        Media(url, httpHeaders: isDirectMediaUrl(Uri.parse(url)) ? mediaAccessHeaders() : const {}),
+        play: !_paused,
+      );
       _opened = true;
       await _applySubtitle();
     } catch (e) {
@@ -497,15 +761,48 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
     }
   }
 
+  static List<String> _extractSubtitleNames(dynamic filesList) {
+    if (filesList is! List) return const [];
+    final List<String> result = [];
+    for (final item in filesList) {
+      if (item is Map) {
+        final names = item['names'];
+        if (names is List) {
+          for (final n in names) {
+            if (n != null) result.add('$n');
+          }
+        }
+      } else if (item != null) {
+        final s = '$item';
+        if (s.isNotEmpty) result.add(s);
+      }
+    }
+    return result;
+  }
+
+  String _buildSubUri(String file) {
+    if (file.startsWith('http://') || file.startsWith('https://')) {
+      return withMediaAccessKey(file);
+    }
+    if (file.startsWith('movie/') || file.startsWith('tv/')) {
+      return withMediaAccessKey('${Api.speedSubtitles}/$file');
+    }
+    final prefix = _isTv ? 'tv/${js(_id)}' : 'movie/${js(_id)}';
+    return withMediaAccessKey('${Api.speedSubtitles}/$prefix/$file');
+  }
+
   /// RN: `textTracks` (only while captions are on) from `SPEED_SUBTITLES/<id>/<file>`
   /// and `selectedTextTrack` = first file.
   Future<void> _applySubtitle() async {
     if (!_opened) return;
     try {
       if (_caption && _subFiles.isNotEmpty) {
-        final file = _subFiles.first;
+        final idx = _selectedSubIndex.clamp(0, _subFiles.length - 1);
+        final file = _subFiles[idx];
+        final subUri = _buildSubUri(file);
+        final title = file.split('/').last.split('.').first;
         await _player.setSubtitleTrack(
-            SubtitleTrack.uri('$_subtitleUrl/$file', title: file.split('.').first, language: 'en'));
+            SubtitleTrack.uri(subUri, title: title, language: 'en'));
       } else {
         await _player.setSubtitleTrack(SubtitleTrack.no());
       }
@@ -514,22 +811,180 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
     }
   }
 
+  void _selectSubtitleTrack(int index) {
+    if (index < 0 || index >= _subFiles.length) return;
+    setState(() {
+      _selectedSubIndex = index;
+      _caption = true;
+    });
+    _applySubtitle();
+    RemoteService.instance.subtitle(true);
+    _showControls();
+    _downloadSelectedSubtitle(index);
+  }
+
+  String _buildDownloadSubUrl(String subFile, String idStr) {
+    if (subFile.startsWith('http://') || subFile.startsWith('https://')) {
+      return subFile;
+    }
+    if (Api.downloadSubtitle.isNotEmpty) {
+      if (subFile.startsWith('movie/') || subFile.startsWith('tv/')) {
+        return '${Api.downloadSubtitle}/$subFile';
+      }
+      final prefix = _isTv ? 'tv/$idStr' : 'movie/$idStr';
+      return '${Api.downloadSubtitle}/$prefix/$subFile';
+    }
+    return _buildSubUri(subFile);
+  }
+
+  Future<String?> _downloadSelectedSubtitle([int? index]) async {
+    final idStr = js(_id);
+    if (idStr.isEmpty || idStr == 'null') return null;
+
+    if (_subFiles.isEmpty && !_subtitleReady) {
+      await _getSubtitles();
+    }
+
+    String? subUrl;
+    String? fallbackUrl;
+
+    if (_subFiles.isNotEmpty) {
+      final idx = (index ?? _selectedSubIndex).clamp(0, _subFiles.length - 1);
+      final subFile = _subFiles[idx];
+      subUrl = _buildDownloadSubUrl(subFile, idStr);
+      fallbackUrl = _buildSubUri(subFile);
+    } else if (Api.hostSub.isNotEmpty) {
+      final prefix = _isTv ? 'tv/$idStr' : 'movie/$idStr';
+      subUrl = '${Api.hostSub}/$prefix';
+    }
+
+    if (subUrl == null || subUrl.isEmpty) return null;
+
+    if (mounted) setState(() => _subtitleProgress = 0);
+
+    String? subtitlePath;
+    try {
+      debugPrint('Downloading subtitle from: $subUrl');
+      subtitlePath = await OfflineStore.downloadFile(
+        'subtitle',
+        subUrl,
+        idStr,
+        onProgress: (p) {
+          if (mounted) setState(() => _subtitleProgress = p);
+        },
+      );
+    } catch (e) {
+      debugPrint('subtitle download failed: $e');
+    }
+
+    if (subtitlePath == null && fallbackUrl != null && fallbackUrl != subUrl) {
+      try {
+        debugPrint('Fallback downloading subtitle from: $fallbackUrl');
+        subtitlePath = await OfflineStore.downloadFile(
+          'subtitle',
+          fallbackUrl,
+          idStr,
+          onProgress: (p) {
+            if (mounted) setState(() => _subtitleProgress = p);
+          },
+        );
+      } catch (e) {
+        debugPrint('fallback subtitle download failed: $e');
+      }
+    }
+
+    if (subtitlePath != null && mounted) {
+      setState(() => _subtitleProgress = 100);
+      try {
+        await OfflineStore.updateSubtitle(idStr, subtitlePath);
+      } catch (_) {}
+    }
+
+    return subtitlePath;
+  }
+
   Future<void> _getSubtitles() async {
-    final res = await Http.postJson(Api.speedSubtitlesFiles, {'id': _id, 'index': _index});
-    if (res is Map && truthy(res['status']) && res['files'] is List) {
-      debugPrint('gotten files: ${res['files']}');
+    final isTv = _isTv;
+    List<String> files = [];
+    try {
+      if (Api.speedSubtitlesStoredFiles.isNotEmpty) {
+        final typesToTry = isTv ? ['episode', 'tv'] : ['movie'];
+        for (final t in typesToTry) {
+          final cached = await Http.postJson(Api.speedSubtitlesStoredFiles, {
+            'id': _id,
+            'type': t,
+            if (truthy(_serieID)) 'serieID': _serieID,
+          });
+          if (cached is Map && truthy(cached['status']) && cached['files'] is List) {
+            files = _extractSubtitleNames(cached['files']);
+            if (files.isNotEmpty) break;
+          }
+        }
+
+        if (files.isEmpty && isTv && truthy(_serieID) && _serieID != _id) {
+          for (final t in ['tv', 'episode']) {
+            final cached = await Http.postJson(Api.speedSubtitlesStoredFiles, {
+              'id': _serieID,
+              'type': t,
+            });
+            if (cached is Map && truthy(cached['status']) && cached['files'] is List) {
+              files = _extractSubtitleNames(cached['files']);
+              if (files.isNotEmpty) break;
+            }
+          }
+        }
+      }
+
       if (!mounted) return;
-      setState(() => _subFiles = (res['files'] as List).map((e) => '$e').toList());
+      setState(() {
+        _subFiles = files;
+        _selectedSubIndex = 0;
+        _subtitleReady = true;
+      });
       await _applySubtitle();
+    } catch (e) {
+      debugPrint('Error fetching subtitles: $e');
     }
   }
 
   void _showControls() {
-    setState(() => _controlsVisible = true);
+    if (mounted && !_controlsVisible) {
+      setState(() => _controlsVisible = true);
+    }
+    _resetIdleTimer();
+  }
+
+  void _resetIdleTimer() {
     _hideTimer?.cancel();
-    _hideTimer = Timer(const Duration(seconds: 5), () {
+    _hideTimer = Timer(_idleDuration, () {
       if (mounted) setState(() => _controlsVisible = false);
     });
+  }
+
+  void _hideControls() {
+    _lastManualHideMs = DateTime.now().millisecondsSinceEpoch;
+    _hideTimer?.cancel();
+    if (mounted) {
+      setState(() => _controlsVisible = false);
+    }
+  }
+
+  void _toggleControls() {
+    if (_controlsVisible) {
+      _hideControls();
+    } else {
+      _showControls();
+    }
+  }
+
+  void _onUserInteraction() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastManualHideMs < 300) return;
+    if (!_controlsVisible) {
+      _showControls();
+    } else {
+      _resetIdleTimer();
+    }
   }
 
   Future<void> _speedPlay() async {
@@ -538,6 +993,9 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
     _paused ? _player.pause() : _player.play();
     // New state: true = TV should play.
     await RemoteService.instance.play(!_paused);
+    if (_party != null && _party!.isHost) {
+      _party!.syncNow(_paused ? 'pause' : 'play', null, !_paused);
+    }
   }
 
   Future<void> _changeSubtitle() async {
@@ -552,19 +1010,73 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
     await RemoteService.instance.mute(_mute);
   }
 
+  Future<void> _toggleAudioTrack() async {
+    _showControls();
+    final next = await togglePlayerAudioTrack(
+      context: context,
+      player: _player,
+      tracks: _audioTracks,
+      current: _currentAudioTrack,
+    );
+    if (next != null && mounted) {
+      setState(() => _currentAudioTrack = next);
+    }
+  }
+
+  Future<void> _pickAudioTrack() async {
+    _showControls();
+    final chosen = await showAudioTrackPicker(
+      context: context,
+      player: _player,
+      tracks: _audioTracks,
+      current: _currentAudioTrack,
+    );
+    if (chosen != null && mounted) {
+      setState(() => _currentAudioTrack = chosen);
+    }
+  }
+
   Future<void> _slideSeek(double value) async {
     if (_refuseGuest()) {
       setState(() => _seeking = false);
       return;
     }
+    _showControls();
+    final maxSec = _duration > 0 ? _duration : value;
+    final targetSec = value.clamp(0.0, maxSec).toDouble();
     setState(() {
-      _currentTime = value;
-      _seeking = false;
+      _currentTime = targetSec;
+      _seekTargetSeconds = targetSec;
+      _seeking = true;
       _paused = false;
     });
-    await _player.seek(Duration(milliseconds: (value * 1000).round()));
-    await _player.play();
-    await RemoteService.instance.slide(value);
+    _seekGuardUntilMs = DateTime.now().millisecondsSinceEpoch + 1500;
+    try {
+      await _player.seek(Duration(milliseconds: (targetSec * 1000).round()));
+      if (_paused || !_player.state.playing) {
+        await _player.play();
+      }
+    } catch (e) {
+      debugPrint('seek error: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _currentTime = targetSec;
+          _seeking = false;
+        });
+      }
+    }
+    await RemoteService.instance.slide(targetSec);
+    if (_party != null && _party!.isHost) {
+      _party!.syncNow('seek', Duration(milliseconds: (targetSec * 1000).round()), !_paused);
+    }
+  }
+
+  Future<void> _skipBySeconds(double deltaSeconds) async {
+    final baseSec = _seekTargetSeconds ?? _currentTime;
+    final maxSec = _duration > 0 ? _duration : (baseSec + deltaSeconds.abs());
+    final targetSec = (baseSec + deltaSeconds).clamp(0.0, maxSec).toDouble();
+    await _slideSeek(targetSec);
   }
 
   // ------------------------------------------------------ payment / views
@@ -631,6 +1143,16 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
       'email': await Prefs.user,
       'platform': 'mobile',
       'wireframe': 'speed',
+      'type': {
+        'name': _serieName,
+        'season': _season,
+        'episode': _episode,
+        'id': _id,
+        'serieID': _serieID,
+        'anime': _anime,
+        'background': _background,
+        'mode': _isTv ? 'tv' : 'movie',
+      },
     });
     if (res is Map && truthy(res['status']) && mounted) {
       setState(() => _views = _views + toNum(res['count']).toInt());
@@ -651,6 +1173,45 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
 
   // ------------------------------------------------------------ seasons
 
+  Future<void> _fetchMovieLogoIfNeeded() async {
+    if (truthy(_logoPath)) return;
+    final idInt = int.tryParse(_id ?? '') ?? -1;
+    if (idInt < 0) return;
+    final keys = KeyService.instance;
+    await keys.ready;
+    try {
+      final fetched = await Gql.query(kFetchImageQuery, {
+        'type': 'movie',
+        'episode': -1,
+        'season': -1,
+        'id': idInt,
+      });
+      final image = fetched?['image'];
+      if (image is Map && truthy(image['success']) && image['data'] is Map) {
+        final logo = (image['data'] as Map)['logo']?.toString();
+        if (mounted && truthy(logo)) {
+          setState(() => _logoPath = logo);
+          return;
+        }
+      }
+      if (keys.movieDb.isNotEmpty && keys.apiKey.isNotEmpty) {
+        final json = await Http.getJson('${keys.movieDb}movie/${js(_id)}/images?api_key=${keys.apiKey}');
+        if (json is Map && mounted) {
+          final data = Map<String, dynamic>.from(json);
+          final path = pickBestImagePath(data);
+          final logo = pickBestLogoPath(data);
+          Gql.mutate(kAddImageMutation, {
+            'meta_data': {'type': 'movie', 'season': -1, 'episode': -1, 'id': idInt},
+            'data': {'id': data['id'], 'path': path, if (logo != null && logo.isNotEmpty) 'logo': logo},
+          });
+          if (truthy(logo)) setState(() => _logoPath = logo);
+        }
+      }
+    } catch (e) {
+      debugPrint('_fetchMovieLogoIfNeeded error: $e');
+    }
+  }
+
   Future<void> _oneRing() async {
     final serieID = _serieID;
     final parsed = serieID != null ? int.tryParse(serieID) : null;
@@ -659,7 +1220,28 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
       'image': {'type': 'tv', 'episode': -1, 'season': -1, 'id': serieID != null ? parsed : -1},
       'credit': {'id': serieID != null ? parsed : 0},
     });
-    final payload = data?['moviePayload'] is Map ? (data!['moviePayload'] as Map)['movie'] : null;
+    final mp = data?['moviePayload'];
+    if (mp is Map && mp['image'] is Map) {
+      final img = mp['image'] as Map;
+      if (truthy(img['success']) && img['data'] is Map) {
+        final logo = (img['data'] as Map)['logo']?.toString();
+        if (mounted && truthy(logo) && !truthy(_logoPath)) {
+          setState(() => _logoPath = logo);
+        }
+      }
+    }
+    if (!truthy(_logoPath) && serieID != null) {
+      final keys = KeyService.instance;
+      await keys.ready;
+      if (keys.movieDb.isNotEmpty && keys.apiKey.isNotEmpty) {
+        final json = await Http.getJson('${keys.movieDb}tv/${js(serieID)}/images?api_key=${keys.apiKey}');
+        if (json is Map && mounted) {
+          final logo = pickBestLogoPath(Map<String, dynamic>.from(json));
+          if (truthy(logo)) setState(() => _logoPath = logo);
+        }
+      }
+    }
+    final payload = mp is Map ? mp['movie'] : null;
     await _tvRing(payload is Map ? Map<String, dynamic>.from(payload) : null);
   }
 
@@ -751,15 +1333,22 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
   }
 
   void _moreQuality() {
+    final resolvedYear = (_year != null && '$_year'.isNotEmpty && '$_year' != 'null')
+        ? '$_year'
+        : (_date != null && '$_date'.length >= 4 ? '$_date'.substring(0, 4) : null);
     _navRoute(Routes.videoStream, {
-      'stream': truthy(_season) ? 'tv' : 'movie',
+      'stream': truthy(_season) ? 'episode' : 'movie',
       'id': _id,
+      'serieID': _serieID,
+      'season': _season,
+      'episode': _episode,
       'name': _serieName,
       'background': _background,
       'date': _date,
-      'year': _year,
+      'year': resolvedYear,
       'imdbId': _imdbId,
       'anime': _anime,
+      'fromMoreQuality': true,
     });
   }
 
@@ -770,7 +1359,7 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
 
   /// Title + poster for the Downloads list. Only blockbuster movies are looked up by id - an episode id or an
   /// Eden id would match some other TMDB movie - the rest use what this screen was opened with.
-  Future<({Map<String, dynamic> data, String? posterUrl})> _downloadDetails(String id) async {
+  Future<({Map<String, dynamic> data, String? posterUrl, String? logoUrl})> _downloadDetails(String id) async {
     final isEpisode = (_serieID ?? '').isNotEmpty || (_serieName ?? '').isNotEmpty;
     final eden = truthy(_p['eden']);
     var data = <String, dynamic>{
@@ -781,7 +1370,46 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
       'eden': eden,
       'series': _serieID,
     };
-    String? posterUrl = (_background ?? '').startsWith('http') ? _background : null;
+    String? posterUrl = (_background ?? '').startsWith('http')
+        ? _background
+        : (eden || EdenImage.isStudio(_background) ? EdenImage.publicUrl(_background) : null);
+
+    if (!eden && !truthy(_logoPath)) {
+      try {
+        final keys = KeyService.instance;
+        await keys.ready;
+        if (keys.movieDb.isNotEmpty && keys.apiKey.isNotEmpty) {
+          final endpoint = isEpisode
+              ? '${keys.movieDb}tv/${js(_serieID ?? id)}/images?api_key=${keys.apiKey}'
+              : '${keys.movieDb}movie/${js(id)}/images?api_key=${keys.apiKey}';
+          final json = await Http.getJson(endpoint);
+          if (json is Map) {
+            final logo = pickBestLogoPath(Map<String, dynamic>.from(json));
+            if (truthy(logo)) _logoPath = logo;
+          }
+        }
+      } catch (e) {
+        debugPrint('download logo fetch failed $e');
+      }
+    }
+
+    String? logoUrl;
+    if (truthy(_logoPath)) {
+      final lStr = '$_logoPath';
+      if (lStr.startsWith('http')) {
+        logoUrl = lStr;
+      } else if (lStr.startsWith('//')) {
+        logoUrl = 'https:$lStr';
+      } else if (eden || EdenImage.isStudio(lStr)) {
+        logoUrl = EdenImage.publicUrl(lStr);
+      } else {
+        final k = KeyService.instance;
+        await k.ready;
+        logoUrl = '${k.imgPoster}$lStr';
+      }
+      data['logo'] = _logoPath;
+    }
+
     if (!eden && !isEpisode) {
       try {
         final fetched = await Gql.query(_fetchMovieQuery, {'id': id});
@@ -799,7 +1427,7 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
         debugPrint('download details failed $e');
       }
     }
-    return (data: data, posterUrl: posterUrl);
+    return (data: data, posterUrl: posterUrl, logoUrl: logoUrl);
   }
 
   Future<void> _offlineDownload() async {
@@ -845,12 +1473,19 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
       _progress = 0;
       _subtitleProgress = 0;
     });
+
+    // Start downloading subtitle in parallel with video download
+    final subtitleFuture = _downloadSelectedSubtitle();
+
     String? videoPath;
     var paid = false;
     String? paidWith;
     try {
+      if (!truthy(URLPATH)) {
+        await _fetchUrlPath();
+      }
       // 1. the video - nothing is charged if it doesn't arrive
-      final videoUrl = '${Api.downloadTwo}/${js(_id)}/${js(_index)}';
+      final videoUrl = '${Api.download}/$_cleanUrlPath';
       try {
         videoPath = await OfflineStore.downloadFile('video', videoUrl, id, onProgress: (p) {
           if (mounted) setState(() => _progress = p);
@@ -876,6 +1511,9 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
             'eden': true,
             'content': truthy(_p['eden_series']) ? 'tv' : 'movie',
             'series': _p['eden_series'],
+          } else ...{
+            'content': truthy(_serieID) ? 'tv' : 'movie',
+            'series': _serieID,
           },
         },
         'email': email,
@@ -890,16 +1528,8 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
       paidWith = paidWithOf(pay);
 
       // 3. subtitle, title and poster - none of them stops the save
-      String? subtitlePath;
-      if (_subtitleReady) {
-        try {
-          subtitlePath = await OfflineStore.downloadFile('subtitle', '${Api.hostSub}/${js(_id)}', id, onProgress: (p) {
-            if (mounted) setState(() => _subtitleProgress = p);
-          });
-        } catch (e) {
-          debugPrint('subtitle download failed $e');
-        }
-      }
+      String? subtitlePath = await subtitleFuture;
+      subtitlePath ??= await _downloadSelectedSubtitle();
       final details = await _downloadDetails(id);
       String? imagePath;
       if (details.posterUrl != null) {
@@ -909,8 +1539,24 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
           debugPrint('poster download failed $e');
         }
       }
+      String? logoPath;
+      if (details.logoUrl != null && details.logoUrl!.isNotEmpty) {
+        try {
+          logoPath = await OfflineStore.downloadFile('logo', details.logoUrl!, id);
+        } catch (e) {
+          debugPrint('logo download failed $e');
+        }
+      }
 
-      final result = await OfflineStore.saveVideo(videoPath, subtitlePath, imagePath, details.data, id, 'mp4');
+      final result = await OfflineStore.saveVideo(
+        videoPath,
+        subtitlePath,
+        imagePath,
+        details.data,
+        id,
+        'mp4',
+        logoUri: logoPath,
+      );
       if (!mounted) return;
       if (result.status) {
         showUkoAlert(context, 'Downloaded',
@@ -994,66 +1640,127 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
   }
 
   Widget _header(double width) {
+    final displayTitle = _serieName ?? P.str(_p, 'name') ?? '';
+    final seasonEpisodeSuffix = [
+      if (truthy(_season)) 'Season $_season',
+      if (truthy(_episode)) 'Episode $_episode',
+    ].join(' || ');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(height: width * 0.05),
-        Text(
-          'Playing ${_serieName ?? ''} ${truthy(_season) ? ' || $_season' : ''}${truthy(_episode) ? ' || $_episode' : ''}',
-          style: const TextStyle(color: Colors.white),
-        ),
+        if (truthy(_logoPath))
+          SizedBox(
+            height: 65,
+            width: 240,
+            child: truthy(_p['eden'])
+                ? EdenImage(path: _logoPath, fit: BoxFit.contain)
+                : Picture(picture: _logoPath, fit: BoxFit.contain, alignment: Alignment.centerLeft),
+          )
+        else
+          Text(
+            'Playing $displayTitle',
+            style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
+          ),
+        if (seasonEpisodeSuffix.isNotEmpty)
+          Text(seasonEpisodeSuffix, style: const TextStyle(color: Colors.white)),
         Row(children: [
           Text('$_views ', style: const TextStyle(color: Colors.white)),
           const Icon(Icons.visibility_outlined, color: Colors.white),
-        ]),
-        SizedBox(
-          width: width * 0.4,
-          child: InkWell(
+          const SizedBox(width: 16),
+          InkWell(
             onTap: _moreQuality,
             child: const Text('More Quality',
                 style: TextStyle(color: Colors.white, decoration: TextDecoration.underline, decorationColor: Colors.white)),
           ),
-        ),
+          const Spacer(),
+          InkWell(
+            onTap: _hideControls,
+            borderRadius: BorderRadius.circular(16),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: UkoColors.yellow, width: 1.5),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.visibility_off_outlined, color: UkoColors.yellow, size: 16),
+                  SizedBox(width: 4),
+                  Text('Hide', style: TextStyle(color: UkoColors.yellow, fontSize: 12, fontWeight: FontWeight.bold)),
+                ],
+              ),
+            ),
+          ),
+        ]),
         SizedBox(height: width * 0.20),
         Wrap(
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            _roundButton(
-              width: width,
-              onTap: _speedPlay,
-              child: Icon(_paused ? Icons.play_circle_outline : Icons.pause_circle_outline, size: 30, color: Colors.black),
-            ),
-            Container(
-              margin: EdgeInsets.only(top: width * 0.01),
-              width: width * 0.8,
-              height: 50,
-              decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.7), borderRadius: BorderRadius.circular(6)),
-              child: Row(children: [
-                SizedBox(
-                  width: 60,
-                  child: Text(formatPlayerTime(_currentTime * 1000),
-                      textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 11)),
-                ),
-                Expanded(
-                  child: Slider(
-                    min: 0,
-                    max: _duration > 0 ? _duration : 1,
-                    value: _currentTime.clamp(0, _duration > 0 ? _duration : 1).toDouble(),
-                    activeColor: const Color(0xFFE50914),
-                    inactiveColor: const Color(0xFF555555),
-                    thumbColor: const Color(0xFFE50914),
-                    onChangeStart: (_) => setState(() => _seeking = true),
-                    onChanged: (v) => setState(() => _currentTime = v),
-                    onChangeEnd: _slideSeek,
+            if (!_guestLocked) ...[
+              _roundButton(
+                width: width,
+                onTap: _speedPlay,
+                child: Icon(_paused ? Icons.play_circle_outline : Icons.pause_circle_outline, size: 30, color: Colors.black),
+              ),
+              _roundButton(
+                width: width,
+                marginPct: 0.005,
+                onTap: () => _skipBySeconds(-10),
+                child: const Icon(Icons.replay_10, size: 26, color: Colors.black),
+              ),
+              _roundButton(
+                width: width,
+                marginPct: 0.005,
+                onTap: () => _skipBySeconds(10),
+                child: const Icon(Icons.forward_10, size: 26, color: Colors.black),
+              ),
+              Container(
+                margin: EdgeInsets.only(top: width * 0.01),
+                width: width * 0.68,
+                height: 50,
+                decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.7), borderRadius: BorderRadius.circular(6)),
+                child: Row(children: [
+                  SizedBox(
+                    width: 60,
+                    child: Text(formatPlayerTime(_currentTime * 1000),
+                        textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 11)),
                   ),
-                ),
-                SizedBox(
-                  width: 60,
-                  child: Text(formatPlayerTime(_duration * 1000),
-                      textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 11)),
-                ),
-              ]),
-            ),
+                  Expanded(
+                    child: Slider(
+                      min: 0,
+                      max: _duration > 0 ? _duration : 1,
+                      value: _currentTime.clamp(0, _duration > 0 ? _duration : 1).toDouble(),
+                      activeColor: const Color(0xFFE50914),
+                      inactiveColor: const Color(0xFF555555),
+                      thumbColor: const Color(0xFFE50914),
+                      onChangeStart: (v) {
+                        _showControls();
+                        setState(() {
+                          _seeking = true;
+                          _currentTime = v;
+                        });
+                      },
+                      onChanged: (v) {
+                        _showControls();
+                        setState(() {
+                          _seeking = true;
+                          _currentTime = v;
+                        });
+                      },
+                      onChangeEnd: _slideSeek,
+                    ),
+                  ),
+                  SizedBox(
+                    width: 60,
+                    child: Text(formatPlayerTime(_duration * 1000),
+                        textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 11)),
+                  ),
+                ]),
+              ),
+            ],
             _roundButton(
               width: width,
               onTap: _changeLike,
@@ -1077,6 +1784,20 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
               child: Icon(_mute ? Icons.volume_off_outlined : Icons.volume_up_outlined,
                   color: _mute ? UkoColors.yellow : Colors.black),
             ),
+            if (_audioTracks.length > 1)
+              PlayerAudioTrackButton(
+                width: width,
+                tracks: _audioTracks,
+                currentTrack: _currentAudioTrack,
+                onToggle: _toggleAudioTrack,
+                onPick: _pickAudioTrack,
+              ),
+            _roundButton(
+              width: width,
+              marginPct: 0.005,
+              onTap: _hideControls,
+              child: const Icon(Icons.visibility_off_outlined, color: Colors.black),
+            ),
           ],
         ),
         Row(children: [
@@ -1095,7 +1816,7 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 const Icon(Icons.groups, color: UkoColors.yellow, size: 18),
                 const SizedBox(width: 6),
-                Text(_party == null ? 'Start a reaction' : (_partyPanel ? 'Hide reaction' : 'Show reaction'),
+                Text(_party == null ? 'Start a watch party' : (_partyPanel ? 'Hide watch party' : 'Show watch party'),
                     style: const TextStyle(color: UkoColors.yellow)),
               ]),
             ),
@@ -1131,11 +1852,114 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
               const Text('Video Progress', style: TextStyle(color: Colors.white)),
               _progressBar(_progress),
               Text('$_progress%', style: const TextStyle(color: Colors.white)),
-              const Text('Subtitle Progress', style: TextStyle(color: Colors.white)),
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                children: [
+                  const Text('Subtitle Progress', style: TextStyle(color: Colors.white)),
+                  if (_subFiles.isNotEmpty)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: UkoColors.yellow.withValues(alpha: 0.25),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: UkoColors.yellow, width: 0.8),
+                      ),
+                      child: const Text(
+                        'click subtitle below to download',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: UkoColors.yellow,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
               _progressBar(_subtitleProgress),
               Text('$_subtitleProgress%', style: const TextStyle(color: Colors.white)),
             ],
           ),
+        if (_subFiles.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              Container(
+                height: 36,
+                alignment: Alignment.centerLeft,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                color: Colors.white.withValues(alpha: 0.8),
+                child: Text(
+                  'Subtitles (${_subFiles.length})',
+                  style: const TextStyle(fontSize: 16, color: Colors.black, fontWeight: FontWeight.bold),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: UkoColors.yellow.withValues(alpha: 0.25),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: UkoColors.yellow, width: 1),
+                ),
+                child: const Text(
+                  'click subtitle below to download',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          SizedBox(
+            height: 64,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              itemCount: _subFiles.length,
+              itemBuilder: (context, idx) {
+                final selected = _caption && _selectedSubIndex == idx;
+                final label = _subFiles[idx].split('/').last.split('.').first;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 10),
+                  child: InkWell(
+                    onTap: () => _selectSubtitleTrack(idx),
+                    child: Container(
+                      width: width * 0.28,
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.65),
+                        border: Border(
+                          left: BorderSide(
+                            color: selected ? UkoColors.yellow : Colors.white,
+                            width: selected ? 4 : 2,
+                          ),
+                        ),
+                      ),
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        label.isNotEmpty ? label : 'Sub ${idx + 1}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: selected ? UkoColors.yellow : Colors.white,
+                          fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ] else ...[
+          const SizedBox(height: 8),
+          const Text('No subtitles', style: TextStyle(color: Colors.white70, fontSize: 13)),
+        ],
       ],
     );
   }
@@ -1192,14 +2016,31 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
     final showSeasons = truthy(_season) && _tv.isNotEmpty;
     return Scaffold(
       backgroundColor: Colors.black,
-      body: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: _showControls,
-        child: Stack(
+      body: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _onUserInteraction(),
+        onPointerMove: (_) => _onUserInteraction(),
+        onPointerHover: (_) => _onUserInteraction(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            if (!_controlsVisible) {
+              _showControls();
+            }
+          },
+          child: Stack(
           fit: StackFit.expand,
           children: [
-            Video(controller: _controller, controls: NoVideoControls, fit: BoxFit.contain),
-            if (_isLoadingVideo)
+            Positioned.fill(
+              child: RepaintBoundary(
+                child: Video(
+                  controller: _controller,
+                  controls: NoVideoControls,
+                  fit: BoxFit.contain,
+                ),
+              ),
+            ),
+            if (_isLoadingVideo && _party == null)
               IgnorePointer(
                 child: Container(
                   color: Colors.black.withValues(alpha: 0.5),
@@ -1216,31 +2057,67 @@ class _SpeedPlayerScreenState extends State<SpeedPlayerScreen> {
               ),
             if (_controlsVisible)
               Positioned.fill(
-                child: ListView.builder(
-                  padding: const EdgeInsets.only(top: 16),
-                  itemCount: 1 + (showSeasons ? _tv.length : 0),
-                  itemBuilder: (context, i) => i == 0 ? _header(width) : _seasonRow(_tv[i - 1], width),
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: (notification) {
+                    _resetIdleTimer();
+                    return false;
+                  },
+                  child: ListView(
+                    padding: const EdgeInsets.only(top: 16, bottom: 32),
+                    children: [
+                    _header(width),
+                    if (showSeasons) ...[
+                      for (final s in _tv.take(_seasonsToShow)) _seasonRow(s, width),
+                      if (_tv.length > _seasonsToShow)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8, left: 12),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton.icon(
+                              onPressed: () => setState(() => _seasonsToShow += 4),
+                              style: TextButton.styleFrom(
+                                backgroundColor: Colors.black.withValues(alpha: 0.75),
+                                side: const BorderSide(color: UkoColors.yellow, width: 1.5),
+                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                              ),
+                              icon: const Icon(Icons.expand_more, color: UkoColors.yellow),
+                              label: Text(
+                                'More Seasons (${_tv.length - _seasonsToShow} more)',
+                                style: const TextStyle(color: UkoColors.yellow, fontWeight: FontWeight.bold),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ],
                 ),
               ),
-            if (_party != null) Positioned.fill(child: PartyReactionsLayer(room: _party!)),
-            if (_party != null && _partyPanel)
-              Positioned(
-                top: 0,
-                right: 0,
-                bottom: 0,
-                width: width * 0.34,
-                child: SafeArea(
-                  left: false,
-                  child: PartyPanel(
-                    room: _party!,
-                    onLeave: _leaveParty,
-                    onShowOnTv: () => RemoteService.instance.route(TvPaths.party, {'code': _party!.code}, true),
-                  ),
+            ),
+          if (_party != null) Positioned.fill(child: PartyReactionsLayer(room: _party!)),
+          if (_party != null && _partyPanel)
+            Positioned(
+              top: 0,
+              right: 0,
+              bottom: 0,
+              width: width * 0.34,
+              child: SafeArea(
+                left: false,
+                child: PartyPanel(
+                  room: _party!,
+                  onLeave: _leaveParty,
+                  tvViewing: _tvViewing,
+                  onShowOnTv: () {
+                    setState(() => _tvViewing = true);
+                    _player.setVolume(0);
+                    RemoteService.instance.route(TvPaths.party, {'code': _party!.code}, true);
+                  },
                 ),
               ),
-          ],
-        ),
+            ),
+        ],
       ),
-    );
+    ),
+  ),
+);
   }
 }

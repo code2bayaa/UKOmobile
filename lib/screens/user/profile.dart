@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import '../../core/env.dart';
 import '../../core/http.dart';
 import '../../core/theme.dart';
-import '../../routes.dart';
 import '../../services/profile.dart';
 import '../../services/sales_api.dart';
 import '../../widgets/common.dart';
@@ -247,12 +246,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
         Text('Withdrawn: KSh ${n(w['withdrawn']).toStringAsFixed(2)}',
             style: const TextStyle(color: UkoColors.muted, fontSize: 13)),
         const SizedBox(height: 10),
-        OutlinedButton(
-          onPressed: () async {
-            await Nav.push(context, Routes.offlineSales);
-            _loadWallet();
-          },
-          child: const Text('Withdraw to M-PESA / history'),
+        const Text(
+          '(to withdraw sales open a business acccount in Eden)',
+          style: TextStyle(color: UkoColors.yellow, fontSize: 13),
         ),
       ]),
     );

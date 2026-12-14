@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -8,10 +10,11 @@ import '../../services/party.dart';
 /// Watch party side panel over the landscape player (movies PRD #11): camera / mic tiles, chat, emoji, and
 /// the host's End / everyone's Leave. The room itself (relay, calls, sync) is services/party.dart.
 class PartyPanel extends StatefulWidget {
-  const PartyPanel({super.key, required this.room, required this.onLeave, this.onShowOnTv});
+  const PartyPanel({super.key, required this.room, required this.onLeave, this.onShowOnTv, this.tvViewing = false});
   final PartyRoom room;
   final VoidCallback onLeave;
   final VoidCallback? onShowOnTv;
+  final bool tvViewing;
 
   @override
   State<PartyPanel> createState() => _PartyPanelState();
@@ -20,12 +23,33 @@ class PartyPanel extends StatefulWidget {
 class _PartyPanelState extends State<PartyPanel> {
   final _text = TextEditingController();
   final _scroll = ScrollController();
+  Timer? _clockTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && !widget.room.isHost && widget.room.hostPlaying == true) {
+        setState(() {});
+      }
+    });
+  }
 
   @override
   void dispose() {
+    _clockTimer?.cancel();
     _text.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  String _fmtDuration(Duration d) {
+    final total = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final h = total ~/ 3600;
+    final m = (total % 3600) ~/ 60;
+    final s = total % 60;
+    String two(int n) => n.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
   }
 
   void _send() {
@@ -52,6 +76,23 @@ class _PartyPanelState extends State<PartyPanel> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _header(room),
+                  if (widget.tvViewing)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4),
+                      child: Row(
+                        children: [
+                          Icon(Icons.tv, color: UkoColors.yellow, size: 13),
+                          SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              'Recording on mobile · Viewing on TV',
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: UkoColors.yellow, fontSize: 11),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   if (room.status == 'connecting')
                     const Padding(
                       padding: EdgeInsets.only(top: 4),
@@ -82,56 +123,94 @@ class _PartyPanelState extends State<PartyPanel> {
 
   Widget _header(PartyRoom room) {
     final fee = (room.party?['fee'] as num?)?.toInt() ?? 0;
-    return Row(children: [
-      const Icon(Icons.groups, color: UkoColors.yellow, size: 18),
-      const SizedBox(width: 6),
-      InkWell(
-        onTap: () {
-          Clipboard.setData(ClipboardData(text: room.code));
-          ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('Party code copied')));
-        },
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(color: Colors.white12, borderRadius: BorderRadius.circular(4)),
-          child: Text(room.code, style: const TextStyle(color: Colors.white, letterSpacing: 2, fontSize: 13)),
-        ),
-      ),
-      const SizedBox(width: 6),
-      Expanded(
-        child: Text('${room.peers.length + 1} watching · ${fee > 0 ? '$fee cr' : 'free'}',
-            overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white60, fontSize: 11)),
-      ),
-      if (widget.onShowOnTv != null)
-        IconButton(
-          tooltip: 'Show on TV',
-          visualDensity: VisualDensity.compact,
-          onPressed: widget.onShowOnTv,
-          icon: const Icon(Icons.tv, color: Colors.white70, size: 18),
-        ),
-      TextButton(
-        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-        onPressed: () async {
-          if (room.isHost) {
-            final ok = await showDialog<bool>(
-              context: context,
-              builder: (c) => AlertDialog(
-                title: const Text('End the party?'),
-                content: const Text('Everyone leaves the room; each of you can keep watching on your own.'),
-                actions: [
-                  TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
-                  TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('End party')),
-                ],
-              ),
-            );
-            if (ok == true) await room.end();
-          } else {
-            widget.onLeave();
-          }
-        },
-        child: Text(room.isHost ? 'End' : 'Leave',
-            style: TextStyle(color: room.isHost ? Colors.redAccent : Colors.white70, fontSize: 12)),
-      ),
-    ]);
+    final totalJoin = 200 + fee;
+    final hostPos = room.hostPositionNow;
+    final hostDur = room.hostDuration;
+    final hostPlaying = room.hostPlaying;
+    final syncLabel = hostPlaying == null
+        ? null
+        : '${hostPlaying ? 'Playing' : 'Paused by host'}'
+            '${hostPos != null ? ' · ${_fmtDuration(hostPos)}${hostDur > Duration.zero ? ' / ${_fmtDuration(hostDur)}' : ''}' : ''}';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(children: [
+          const Icon(Icons.groups, color: UkoColors.yellow, size: 18),
+          const SizedBox(width: 6),
+          InkWell(
+            onTap: () {
+              Clipboard.setData(ClipboardData(text: room.code));
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('Party code copied')));
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(color: Colors.white12, borderRadius: BorderRadius.circular(4)),
+              child: Text(room.code, style: const TextStyle(color: Colors.white, letterSpacing: 2, fontSize: 13)),
+            ),
+          ),
+          const Spacer(),
+          if (widget.onShowOnTv != null)
+            IconButton(
+              tooltip: 'Show on TV',
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              onPressed: () {
+                widget.onShowOnTv!();
+                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                  const SnackBar(content: Text('Sent watch party to your TV')),
+                );
+              },
+              icon: const Icon(Icons.tv, color: Colors.white70, size: 18),
+            ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: () async {
+              if (room.isHost) {
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (c) => AlertDialog(
+                    title: const Text('End the party?'),
+                    content: const Text('Everyone leaves the room; each of you can keep watching on your own.'),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+                      TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('End party')),
+                    ],
+                  ),
+                );
+                if (ok == true) await room.end();
+              } else {
+                widget.onLeave();
+              }
+            },
+            child: Text(
+              room.isHost ? 'End party' : 'Leave watch party',
+              style: TextStyle(color: room.isHost ? Colors.redAccent : Colors.white70, fontSize: 12),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 2),
+        Row(children: [
+          Expanded(
+            child: Text(
+              '${room.peers.length + 1} watching · ${fee > 0 ? '$totalJoin cr (200+$fee)' : '200 cr'}',
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white60, fontSize: 11),
+            ),
+          ),
+          if (!room.isHost && syncLabel != null)
+            Text(
+              syncLabel,
+              style: const TextStyle(color: UkoColors.yellow, fontSize: 10),
+            ),
+        ]),
+      ],
+    );
   }
 
   Widget _tiles(PartyRoom room) {
@@ -144,13 +223,14 @@ class _PartyPanelState extends State<PartyPanel> {
           mirror: true,
           host: room.isHost),
       for (final p in room.peers.values)
-        _Tile(
-            renderer: p.renderer,
-            name: p.name,
-            camera: p.camera && p.media,
-            mic: p.mic,
-            tv: p.device == 'tv',
-            host: p.isHost),
+        if (room.myUid == 0 || p.uid != room.myUid || p.device != 'tv')
+          _Tile(
+              renderer: p.renderer,
+              name: p.name,
+              camera: p.camera && p.media,
+              mic: p.mic,
+              tv: p.device == 'tv',
+              host: p.isHost),
     ];
     return ListView.separated(
       scrollDirection: Axis.horizontal,

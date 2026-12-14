@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:graphql_flutter/graphql_flutter.dart';
 
 import '../core/env.dart';
+import '../core/http.dart';
 
 /// Port of graphQL/apollo.ts. Endpoint = GRAPHQL (development) or GRAPHQL_LIVE.
 ///
@@ -19,7 +20,7 @@ class Gql {
     final uri = Env.isDev ? Env.graphql : Env.graphqlLive;
     if (kDebugMode) debugPrint('GraphQL Endpoint: $uri');
     return GraphQLClient(
-      link: HttpLink(uri.isEmpty ? 'http://127.0.0.1/graphql' : uri),
+      link: HttpLink(uri.isEmpty ? 'http://127.0.0.1/graphql' : uri, httpClient: Http.client),
       cache: GraphQLCache(store: InMemoryStore()),
       defaultPolicies: DefaultPolicies(
         query: Policies(fetch: FetchPolicy.cacheFirst, error: ErrorPolicy.none),

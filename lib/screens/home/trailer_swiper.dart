@@ -185,154 +185,176 @@ class _VideoItemState extends State<_VideoItem> {
     final overview = '${movie['overview'] ?? ''}';
     final poster = movie['poster_path'];
 
-    return LayoutBuilder(builder: (context, c) {
-      return ColoredBox(
-        color: Colors.black,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            // Background: blurred YouTube thumbnail (blurRadius 10)
-            ClipRect(
-              child: ImageFiltered(
-                imageFilter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                child: Image.network(
-                  'https://img.youtube.com/vi/$_videoId/maxresdefault.jpg',
-                  fit: BoxFit.cover,
-                  errorBuilder: (context, e, st) => const ColoredBox(color: Colors.black),
-                ),
+    return ColoredBox(
+      color: Colors.black,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Background: blurred YouTube thumbnail (blurRadius 10)
+          ClipRect(
+            child: ImageFiltered(
+              imageFilter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+              child: Image.network(
+                'https://img.youtube.com/vi/$_videoId/maxresdefault.jpg',
+                fit: BoxFit.cover,
+                errorBuilder: (context, e, st) => const ColoredBox(color: Colors.black),
               ),
             ),
-            // Overlay rgba(0,0,0,0.4)
-            ColoredBox(color: Colors.black.withValues(alpha: 0.4)),
-            // Video: absolute, top 20%, full width, height 250
-            Positioned(
-              top: c.maxHeight * 0.2,
-              left: 0,
-              right: 0,
-              height: 250,
-              child: YtPlayer(
-                videoId: _videoId,
-                active: widget.isActive,
-                autoplay: widget.isActive,
-                muted: widget.muted,
-                onEnded: _ended,
-              ),
-            ),
-            Positioned(
-              top: c.maxHeight * 0.2 + 258,
-              right: 12,
-              child: IconButton.filledTonal(
-                tooltip: widget.muted ? 'Sound on' : 'Sound off',
-                onPressed: widget.onMute,
-                icon: Icon(widget.muted ? Icons.volume_off : Icons.volume_up),
-              ),
-            ),
-            // Content (justifyContent: flex-end)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (_eden)
-                          Container(
-                            margin: const EdgeInsets.only(bottom: 6),
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                            decoration: BoxDecoration(
-                                border: Border.all(color: UkoColors.border), borderRadius: BorderRadius.circular(4)),
-                            child: const Text('EDEN MINI SERIES',
-                                style: TextStyle(color: UkoColors.divider, fontSize: 11, letterSpacing: 1.2)),
-                          ),
-                        Text(title,
-                            style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
-                        // the reel's own name under its title (a title has many reels)
-                        if (_eden && reelName.isNotEmpty && reelName != title)
-                          Text(reelName, style: const TextStyle(color: UkoColors.divider)),
-                        if (tagline.isNotEmpty)
-                          Text('"$tagline"',
-                              style: const TextStyle(color: UkoColors.yellow, fontStyle: FontStyle.italic)),
-                        if (detail != null)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 10),
-                            child: OutlinedButton.icon(
-                              onPressed: () => Nav.push(context, detail, {'id': id}),
-                              icon: const Icon(Icons.info_outline, size: 18),
-                              label: const Text('Read more', style: TextStyle(fontWeight: FontWeight.bold)),
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: UkoColors.yellow,
-                                backgroundColor: Colors.black.withValues(alpha: 0.65),
-                                side: const BorderSide(color: UkoColors.yellow, width: 2),
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (status.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 6),
-                            child: Text(status, style: const TextStyle(color: UkoColors.yellow)),
-                          ),
-                        const SizedBox(height: 6),
-                        Row(
+          ),
+          // Overlay rgba(0,0,0,0.4)
+          ColoredBox(color: Colors.black.withValues(alpha: 0.4)),
+          // Clean vertical layout: title at top, video clearly visible in the middle,
+          // separated from the bottom-left poster image and right-side overview + Read more.
+          SafeArea(
+            bottom: false,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_eden || widget.item['sponsored'] == true)
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
                           children: [
                             if (_eden)
-                              // Eden posters are bucket keys, never TMDB paths
-                              EdenImage(
-                                path: poster is String ? poster : null,
-                                width: 100,
-                                height: 150,
-                                borderRadius: BorderRadius.circular(10),
-                              )
-                            else
-                              Picture(
-                                picture: poster is String ? poster : null,
-                                width: 100,
-                                height: 150,
-                                borderRadius: BorderRadius.circular(10),
+                              Container(
+                                margin: const EdgeInsets.only(bottom: 4),
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                    border: Border.all(color: UkoColors.border), borderRadius: BorderRadius.circular(4)),
+                                child: const Text('EDEN SHORTS',
+                                    style: TextStyle(color: UkoColors.divider, fontSize: 11, letterSpacing: 1.2)),
                               ),
-                            const SizedBox(width: 16),
-                            Expanded(
-                              child: Padding(
-                                padding: const EdgeInsets.only(top: 8),
-                                child: Text(
-                                  overview,
-                                  maxLines: 3,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: Colors.white),
-                                ),
+                            if (widget.item['sponsored'] == true)
+                              Container(
+                                margin: const EdgeInsets.only(bottom: 4),
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                    color: UkoColors.yellow, borderRadius: BorderRadius.circular(4)),
+                                child: const Text('SPONSORED',
+                                    style: TextStyle(color: Colors.black, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 0.8)),
                               ),
-                            ),
                           ],
                         ),
-                      ],
-                    ),
+                      Text(title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
+                      // the reel's own name under its title (a title has many reels)
+                      if (_eden && reelName.isNotEmpty && reelName != title)
+                        Text(reelName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: UkoColors.divider)),
+                      if (tagline.isNotEmpty)
+                        Text('"$tagline"',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: UkoColors.yellow, fontStyle: FontStyle.italic)),
+                    ],
                   ),
-                  Container(
-                    width: double.infinity,
-                    color: Colors.black.withValues(alpha: 0.45),
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-                    child: widget.reactions,
+                ),
+                Expanded(
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      SizedBox(
+                        width: double.infinity,
+                        height: 240,
+                        child: YtPlayer(
+                          videoId: _videoId,
+                          active: widget.isActive,
+                          autoplay: widget.isActive,
+                          muted: widget.muted,
+                          onEnded: _ended,
+                        ),
+                      ),
+                      Positioned(
+                        bottom: 8,
+                        right: 12,
+                        child: IconButton.filledTonal(
+                          tooltip: widget.muted ? 'Sound on' : 'Sound off',
+                          onPressed: widget.onMute,
+                          icon: Icon(widget.muted ? Icons.volume_off : Icons.volume_up),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      if (_eden)
+                        // Eden posters are bucket keys, never TMDB paths
+                        EdenImage(
+                          path: poster is String ? poster : null,
+                          width: 96,
+                          height: 140,
+                          borderRadius: BorderRadius.circular(10),
+                        )
+                      else
+                        Picture(
+                          picture: poster is String ? poster : null,
+                          width: 96,
+                          height: 140,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (status.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Text(status, style: const TextStyle(color: UkoColors.yellow, fontSize: 12)),
+                              ),
+                            if (overview.isNotEmpty)
+                              Text(
+                                overview,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: Colors.white, fontSize: 13),
+                              ),
+                            if (detail != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: OutlinedButton.icon(
+                                  onPressed: () => Nav.push(context, detail, {'id': id}),
+                                  icon: const Icon(Icons.info_outline, size: 18),
+                                  label: const Text('Read more', style: TextStyle(fontWeight: FontWeight.bold)),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: UkoColors.yellow,
+                                    backgroundColor: Colors.black.withValues(alpha: 0.65),
+                                    side: const BorderSide(color: UkoColors.yellow, width: 2),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  width: double.infinity,
+                  color: Colors.black.withValues(alpha: 0.45),
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                  child: widget.reactions,
+                ),
+              ],
             ),
-          ],
-        ),
-      );
-    });
+          ),
+        ],
+      ),
+    );
   }
 }

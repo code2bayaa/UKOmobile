@@ -66,8 +66,24 @@ class P {
   static String? str(Map<String, dynamic>? p, String k) {
     final v = p?[k];
     if (v == null) return null;
+    if (v is Map && v.containsKey('path')) {
+      final path = v['path']?.toString();
+      return (path == null || path == 'undefined' || path == 'null') ? null : path;
+    }
     final s = v.toString();
     return (s == 'undefined' || s == 'null') ? null : s;
+  }
+
+  /// Extracts a logo path from `p['logo']` or `p['background']['logo']` (as in web-app `background.logo`).
+  static String? logo(Map<String, dynamic>? p) {
+    final direct = str(p, 'logo');
+    if (direct != null && direct.isNotEmpty) return direct;
+    final bg = p?['background'];
+    if (bg is Map) {
+      final l = bg['logo']?.toString();
+      if (l != null && l.isNotEmpty && l != 'undefined' && l != 'null') return l;
+    }
+    return null;
   }
 
   static bool boolOf(Map<String, dynamic>? p, String k) {

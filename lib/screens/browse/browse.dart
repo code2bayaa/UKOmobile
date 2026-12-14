@@ -78,7 +78,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
       : const ['popular', 'trending', 'top_rated', 'upcoming', 'now_playing'];
 
   // eden opens the Eden studios' own catalogue (/eden/movies or /eden/series), as the web's first tile
-  static const _studios = ['eden', 'netflix', 'disney', 'anime', 'hindu', 'korean', 'china'];
+  static const _studios = ['eden', 'anime', 'hindu', 'korean', 'china'];
 
   // ---- GraphQL documents (verbatim from the RN screens) --------------------
   static const _fetchMoviesQueryMovie = r'''
@@ -310,7 +310,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
         final data = await Http.getJson(apiUrl);
         final results = asMapList(data is Map ? data['results'] : null);
         if (results.isEmpty) return null;
-        _upsert(index, results, page, data['total_pages'], data['total_results'], append: !_tv);
+        _upsert(index, results, page, data['total_pages'], data['total_results'], append: false);
         return <String, dynamic>{
           'page': page,
           'results': results,
@@ -364,32 +364,32 @@ class _BrowseScreenState extends State<BrowseScreen> {
     final currentDate = isoDateToday();
     final d = _def(actualIndex);
     final page = pageArg ?? 1;
-    // tv/page.tsx used the "movie" suffix too (cache collision bug) — fixed.
     final suffix = widget.kind.api;
-    // the date keeps a page from being served from the server's memory past its day
+    var currentYearId = yearId;
+    if (!_tv && actualIndex == 'top_rated') {
+      currentYearId = _rotatingYear();
+    } else if (_tv && actualIndex == 'trending') {
+      currentYearId = _rotatingYear();
+    }
     final hashedKey =
-        sha256Hex('$page${js(genreId)}${js(regionId)}${js(languageId)}${js(yearId)}$actualIndex$suffix$currentDate');
+        sha256Hex('$page${js(genreId)}${js(regionId)}${js(languageId)}${js(currentYearId)}$actualIndex$suffix$currentDate');
     final k = KeyService.instance;
 
-    var apiUrl = '${k.movieDb}${d.api}?api_key=${k.apiKey}&language=en-US&page=$page'
-        '&with_genres=${js(genreId)}&with_origin_country=${js(regionId)}&sort_by=popularity.desc'
-        '&with_original_language=${js(languageId)}&primary_release_year=${js(yearId)}';
+    var apiUrl = '${k.movieDb}${d.api}?api_key=${k.apiKey}&language=en-US&page=$page';
+    if (truthy(genreId) || truthy(regionId) || truthy(languageId) || (currentYearId != 0 && currentYearId != false && currentYearId != null)) {
+      apiUrl = '$apiUrl&with_genres=${js(genreId)}&with_origin_country=${js(regionId)}&sort_by=popularity.desc'
+          '&with_original_language=${js(languageId)}&primary_release_year=${js(currentYearId)}';
+    }
     if (!_tv && actualIndex == 'top_rated') {
-      yearId = _rotatingYear();
-      apiUrl = '${k.movieDb}discover/movie?api_key=${k.apiKey}&primary_release_year=$yearId'
+      apiUrl = '${k.movieDb}discover/movie?api_key=${k.apiKey}&primary_release_year=$currentYearId'
           '&sort_by=vote_average.desc&vote_count.gte=300&include_adult=false&language=en-US&page=$page';
-    } else if (_tv && actualIndex == 'trending') {
-      yearId = _rotatingYear();
-      apiUrl = '${k.movieDb}${d.api}?api_key=${k.apiKey}&language=en-US&page=$page'
-          '&with_genres=${js(genreId)}&with_origin_country=${js(regionId)}&sort_by=popularity.desc'
-          '&with_original_language=${js(languageId)}&primary_release_year=$yearId';
     }
 
     Future<bool> freshFetch() async {
       final data = await Http.getJson(apiUrl);
       final results = asMapList(data is Map ? data['results'] : null);
       if (results.isEmpty) return false;
-      _upsert(actualIndex, results, page, data['total_pages'], data['total_results'], append: !_tv);
+      _upsert(actualIndex, results, page, data['total_pages'], data['total_results'], append: false);
       Gql.mutate(_insertSetMutation, {
         'page': page,
         'results': results.map(normalizeMovieResult).toList(),
@@ -400,7 +400,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
           'genre': genreId,
           'region': regionId,
           'language': languageId,
-          'year': yearId,
+          'year': currentYearId,
           'index': actualIndex,
           'date': currentDate,
           'type': suffix,
@@ -409,12 +409,12 @@ class _BrowseScreenState extends State<BrowseScreen> {
       return true;
     }
 
-    if (adjustable || truthy(genreId) || truthy(regionId) || truthy(languageId) || truthy(yearId)) {
+    if (adjustable || truthy(genreId) || truthy(regionId) || truthy(languageId) || truthy(currentYearId)) {
       final fetched = await Gql.query(_fetchSetQuery, {
         'page': page,
         'data': {
           'genre': genreId,
-          'year': yearId,
+          'year': currentYearId,
           'region': regionId,
           'language': languageId,
           'index': actualIndex,
@@ -442,7 +442,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
 
   // ---- navigation -----------------------------------------------------------
   void _openItem(Map<String, dynamic> item) {
-    final state = {'id': item.idInt};
+    final state = {'id': item.idInt, 'auto': true};
     Nav.push(context, _tv ? Routes.tvId : Routes.moviesId, state);
     RemoteService.instance.route(_tv ? TvPaths.tvId : TvPaths.moviesId, state);
   }
@@ -488,7 +488,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
                         padding: EdgeInsets.only(left: width * 0.01),
                         child: CategoryCard(
                           item: _studios[s],
-                          title: _studios[s],
+                          title: _studios[s] == 'china' ? 'chinese' : _studios[s],
                           width: itemWidth,
                           height: 100,
                           onTap: () => _openStudio(_studios[s]),

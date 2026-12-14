@@ -20,7 +20,6 @@ import 'screens/not_found.dart';
 import 'screens/offline/downloads.dart';
 import 'screens/offline/play.dart';
 import 'screens/offline/buy.dart';
-import 'screens/offline/sales.dart';
 import 'screens/offline/sell.dart';
 import 'screens/people/id.dart';
 import 'screens/people/page.dart';
@@ -60,7 +59,6 @@ class Routes {
   // selling downloaded videos phone to phone (movies PRD #10)
   static const offlineSell = '/offline/sell';
   static const offlineBuy = '/offline/buy';
-  static const offlineSales = '/offline/sales';
   static const videoPlay = '/video/play';
   static const videoSpeed = '/video/speed';
   static const videoStream = '/video/stream';
@@ -101,9 +99,9 @@ class Routes {
   static const party = '/party'; // join a watch party by code (movies PRD #11)
   static const reactions = '/reactions'; // live public reactions (movies PRD #11)
 
-  /// `/screens/<platform>` — netflix | disney | anime | hindu | korean | china
+  /// `/screens/<platform>` — netflix | disney | anime | hindu | korean | china | chinese
   static String platform(String key) => '/screens/$key';
-  static const platforms = ['netflix', 'disney', 'anime', 'hindu', 'korean', 'china'];
+  static const platforms = ['netflix', 'disney', 'anime', 'hindu', 'korean', 'korea', 'china', 'chinese'];
 }
 
 class _TabRoute {
@@ -114,7 +112,7 @@ class _TabRoute {
 }
 
 final Map<String, _TabRoute> _tabRoutes = {
-  Routes.home: _TabRoute('Home', UkoTab.home, (p) => const HomeScreen()),
+  Routes.home: _TabRoute('Shorts', UkoTab.home, (p) => const HomeScreen()),
   Routes.moviesPage: _TabRoute('Movies', UkoTab.movies, (p) => const BrowseScreen(kind: MediaKind.movie)),
   Routes.tvPage: _TabRoute('TV Shows', UkoTab.tv, (p) => const BrowseScreen(kind: MediaKind.tv)),
   Routes.peoplePage: _TabRoute('People', UkoTab.people, (p) => const PeoplePageScreen()),
@@ -128,8 +126,8 @@ final Map<String, _TabRoute> _tabRoutes = {
   Routes.tvLogin: _TabRoute('Tv Login', null, (p) => const TvLoginScreen()),
   Routes.remotePad: _TabRoute('TV Remote', null, (p) => const RemotePadScreen()),
   Routes.profile: _TabRoute('Profile', null, (p) => const ProfileScreen()),
-  Routes.party: _TabRoute('Join a reaction', null, (p) => JoinPartyScreen(params: p)),
-  Routes.reactions: _TabRoute('Reactions', null, (p) => const ReactionsScreen()),
+  Routes.party: _TabRoute('Join a watch party', null, (p) => JoinPartyScreen(params: p)),
+  Routes.reactions: _TabRoute('Watch Parties', null, (p) => const ReactionsScreen()),
   Routes.moviesId: _TabRoute('Movie', null, (p) => MovieDetailScreen(params: p)),
   Routes.moviesSimilar: _TabRoute('Similar Movies', null,
       (p) => RelatedScreen(kind: MediaKind.movie, mode: RelatedMode.similar, params: p)),
@@ -161,10 +159,12 @@ final Map<String, _TabRoute> _tabRoutes = {
 const _signInRoutes = <String>{
   Routes.moviesPage,
   Routes.moviesId,
+  Routes.moviesDiscover,
   Routes.tvPage,
   Routes.tvId,
   Routes.tvSeason,
   Routes.tvEpisode,
+  Routes.tvDiscover,
   Routes.profile,
   // PRD #11: a party seat is an account's
   Routes.party,
@@ -172,7 +172,6 @@ const _signInRoutes = <String>{
   // PRD #10: buying and selling run on the account (M-PESA, sales balance)
   Routes.offlineSell,
   Routes.offlineBuy,
-  Routes.offlineSales,
 };
 const _playerRoutes = <String>{Routes.videoSpeed, Routes.videoPlay, Routes.videoStream, Routes.videoVlc};
 
@@ -211,8 +210,6 @@ Route<dynamic> onGenerateRoute(RouteSettings settings) {
       page = SellVideoScreen(params: p);
     case Routes.offlineBuy:
       page = const BuyVideoScreen();
-    case Routes.offlineSales:
-      page = const SellerSalesScreen();
     case Routes.offlinePlay:
       page = OfflinePlayScreen(params: p);
     case Routes.videoPlay:

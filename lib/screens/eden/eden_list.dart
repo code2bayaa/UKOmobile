@@ -15,6 +15,7 @@ import '../../core/theme.dart';
 import '../../core/util.dart';
 import '../../routes.dart';
 import '../../services/graphql.dart';
+import '../../services/region.dart';
 import '../../widgets/common.dart';
 import '../../widgets/eden_image.dart';
 
@@ -24,7 +25,7 @@ const String _edenCollectionQuery = r'''
       data {
         results {
           id original_title original_name title name overview poster_path backdrop_path
-          release_date vote_average
+          release_date vote_average sponsored
         }
         page
         total_pages
@@ -59,6 +60,7 @@ class EdenListScreen extends StatefulWidget {
 
 class _EdenListScreenState extends State<EdenListScreen> {
   late final List<_Row> _rows = [
+    _Row('sponsored', 'sponsored'),
     _Row('trending', 'trending'),
     _Row('popular', 'popular'),
     _Row('top_rated', 'top rated'),
@@ -90,13 +92,15 @@ class _EdenListScreenState extends State<EdenListScreen> {
 
   Future<List<Map<String, dynamic>>> _query(List<String> indexes, int page) async {
     final today = isoDateToday();
+    final region = await viewerRegionCode();
     final data = await Gql.query(
       _edenCollectionQuery,
       {
         'data': [
-          for (final index in indexes) {'index': index, 'page': page, 'date': today, 'type': _type},
+          for (final index in indexes)
+            {'index': index, 'page': page, 'date': today, 'type': _type, 'region': region},
         ],
-        'hashedKey': sha256Hex('eden-mobile$_type$today${indexes.join(',')}$page'),
+        'hashedKey': sha256Hex('eden-mobile$_type$today$region${indexes.join(',')}$page'),
       },
       fetchPolicy: FetchPolicy.networkOnly,
     );
@@ -169,7 +173,13 @@ class _EdenListScreenState extends State<EdenListScreen> {
                     child: const Center(child: CircularProgressIndicator(color: UkoColors.yellow)),
                   );
                 }
-                return _PosterCard(item: row.items[i], width: cardW, height: cardH, onTap: () => _open(row.items[i]));
+                return _PosterCard(
+                  item: row.items[i],
+                  width: cardW,
+                  height: cardH,
+                  sponsored: row.index == 'sponsored' || row.items[i]['sponsored'] == true,
+                  onTap: () => _open(row.items[i]),
+                );
               },
             ),
           ),
@@ -181,11 +191,12 @@ class _EdenListScreenState extends State<EdenListScreen> {
 
 /// web eden POSTER: the studio's poster with the title on a blurred band at the bottom
 class _PosterCard extends StatelessWidget {
-  const _PosterCard({required this.item, required this.width, required this.height, required this.onTap});
+  const _PosterCard({required this.item, required this.width, required this.height, required this.onTap, this.sponsored = false});
   final Map<String, dynamic> item;
   final double width;
   final double height;
   final VoidCallback onTap;
+  final bool sponsored;
 
   @override
   Widget build(BuildContext context) {
@@ -214,6 +225,27 @@ class _PosterCard extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (sponsored)
+                  Positioned(
+                    left: 6,
+                    top: 6,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: UkoColors.yellow,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: const Text(
+                        'SPONSORED',
+                        style: TextStyle(
+                          color: Colors.black,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.6,
+                        ),
+                      ),
+                    ),
+                  ),
                 Positioned(
                   left: 8,
                   right: 8,
@@ -254,7 +286,8 @@ class _EdenCelebratiesState extends State<_EdenCelebraties> {
   }
 
   Future<void> _load() async {
-    final res = await Http.postJson(Api.edenPeople, {'page': 1});
+    final region = await viewerRegionCode();
+    final res = await Http.postJson(Api.edenPeople, {'page': 1, 'region': region});
     if (!mounted) return;
     setState(() {
       if (res is Map && res['success'] == true) {
