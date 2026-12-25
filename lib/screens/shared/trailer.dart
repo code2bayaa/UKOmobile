@@ -68,7 +68,8 @@ class _TrailerScreenState extends State<TrailerScreen> {
       'page': 1,
       'type': widget.kind.api,
       'id': widget.params['id'],
-      'mode': 'title',
+      'eden': widget.params['eden'] ?? true,
+      'mode': 'trailor',
     });
     if (!mounted) return;
     _add(res is Map ? asMapList(res['data']) : const []);

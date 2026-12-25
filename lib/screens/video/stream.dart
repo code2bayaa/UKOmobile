@@ -169,25 +169,49 @@ class _StreamScreenState extends State<StreamScreen> {
     return [...smallest, ...largest, ...otherSized];
   }
 
-  /// Port of web play.jsx cleanTokens.
+  /// Appends deduplicated [incoming] streams after [existing] streams without
+  /// re-filtering or reordering existing entries.
   List<Map<String, dynamic>> _mergeTokens(
     List<Map<String, dynamic>> existing,
     List<Map<String, dynamic>> incoming,
   ) {
     final seen = <String>{};
-    final unique = <Map<String, dynamic>>[];
-    for (final t in [...existing, ...incoming]) {
+    final combined = <Map<String, dynamic>>[];
+
+    String keyOf(Map<String, dynamic> t) {
       final token = t['token']?.toString() ?? '';
       final link = t['link']?.toString() ?? '';
-      final key = token.isNotEmpty ? token : (link.isNotEmpty ? link : "${t['title']}_${t['quality']}_${t['size']}");
+      return token.isNotEmpty
+          ? token
+          : (link.isNotEmpty ? link : "${t['title']}_${t['quality']}_${t['size']}");
+    }
+
+    for (final t in existing) {
+      final key = keyOf(t);
       if (key.isNotEmpty && seen.add(key)) {
-        unique.add(t);
+        combined.add(t);
       }
     }
-    return _cleanTokens(unique);
+
+    for (final t in incoming) {
+      final key = keyOf(t);
+      if (key.isNotEmpty && seen.add(key)) {
+        combined.add({
+          ...t,
+          'seeders': toNum(t['seeders']),
+          'leechers': toNum(t['leechers']),
+          'portal': t['portal'] == false ? 0 : (t['portal'] ?? 0),
+        });
+      }
+    }
+
+    return combined;
   }
 
-  List<Map<String, dynamic>> _cleanTokens(List<Map<String, dynamic>> tokens) {
+  List<Map<String, dynamic>> _cleanTokens(
+    List<Map<String, dynamic>> tokens, {
+    bool updateState = true,
+  }) {
     if (tokens.isEmpty) return [];
     var sorted = _stableSort(
         List<Map<String, dynamic>>.from(tokens), (a, b) => (toNum(b['seeders']) - toNum(a['seeders'])).sign.toInt());
@@ -221,7 +245,7 @@ class _StreamScreenState extends State<StreamScreen> {
               })
           .toList());
       final best = pickBest(ordered);
-      if (mounted) {
+      if (updateState && mounted) {
         setState(() {
           _maxRate = 0;
           _bests = best != null ? {...best} : null;
@@ -249,7 +273,7 @@ class _StreamScreenState extends State<StreamScreen> {
 
     final best = pickBest(newSorted);
 
-    if (mounted) {
+    if (updateState && mounted) {
       setState(() {
         _bests = best != null ? {...best} : null;
         if (newSorted.isNotEmpty) _maxRate = maxRate;
@@ -369,12 +393,15 @@ class _StreamScreenState extends State<StreamScreen> {
               .map((t) => {...t, 'portal': round})
               .toList();
           final withSeason = asMapList(presentSeason['season']).map((t) => {...t, 'portal': round}).toList();
-          final cleanedNoSeason = _cleanTokens(noSeason);
-          final cleanedWithSeason = _cleanTokens(withSeason);
+          final cleanedNoSeason = _cleanTokens(noSeason, updateState: false);
+          final cleanedWithSeason = _cleanTokens(withSeason, updateState: false);
           newlyFetchedTokens.addAll(cleanedNoSeason.map((t) => {...t, 'portal': round}));
           newlyFetchedTokens.addAll(cleanedWithSeason.map((t) => {...t, 'portal': round}));
         } else {
-          final cleaned = _cleanTokens(portalResult.map((t) => {...t, 'portal': round}).toList());
+          final cleaned = _cleanTokens(
+            portalResult.map((t) => {...t, 'portal': round}).toList(),
+            updateState: false,
+          );
           newlyFetchedTokens.addAll(cleaned);
         }
       }
@@ -382,15 +409,26 @@ class _StreamScreenState extends State<StreamScreen> {
       if (newlyFetchedTokens.isNotEmpty) {
         final existingTokens = (_play ?? []).whereType<Map<String, dynamic>>().toList();
         final combined = _mergeTokens(existingTokens, newlyFetchedTokens);
+        num combinedMaxRate = 0;
+        for (final t in combined) {
+          final s = toNum(t['seeders']);
+          if (s > combinedMaxRate) combinedMaxRate = s;
+        }
+        Map<String, dynamic>? nextBest = _bests;
+        if (nextBest == null && combined.isNotEmpty) {
+          nextBest = combined
+                  .where((t) => !(truthy(t['quality']) && RegExp('CAM', caseSensitive: false).hasMatch('${t['quality']}')))
+                  .firstOrNull ??
+              combined.first;
+        }
 
         if (mounted) {
           setState(() {
             _noMoviesFound = false;
             _play = combined;
             _tokensToMutate = combined;
-            if (combined.isNotEmpty) {
-              _maxRate = toNum(combined[0]['seeders']);
-            }
+            _maxRate = combinedMaxRate;
+            if (nextBest != null) _bests = {...nextBest};
           });
         }
         _nowStore(combined);

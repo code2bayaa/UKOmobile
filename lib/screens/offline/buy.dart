@@ -184,8 +184,10 @@ class _BuyVideoScreenState extends State<BuyVideoScreen> {
       _percent = 0;
       _status = 'Paid. Receiving the video from the seller\'s phone...';
     });
-    final key = '${offer['name'] ?? 'sale-$code'}';
-    final format = '${offer['format'] ?? 'mp4'}';
+    final rawName = '${offer['name'] ?? ''}'.replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_').trim();
+    final key = rawName.isNotEmpty ? rawName : 'sale-$code';
+    final rawFormat = '${offer['format'] ?? 'mp4'}'.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '').toLowerCase();
+    final format = rawFormat.isNotEmpty ? rawFormat : 'mp4';
     final q = 'code=$code&ticket=${Uri.encodeQueryComponent(ticket)}';
     try {
       final video = await OfflineStore.downloadFile('video', '$base/uko-sale/video?$q', key, format: format,
@@ -232,8 +234,10 @@ class _BuyVideoScreenState extends State<BuyVideoScreen> {
           const Padding(
             padding: EdgeInsets.all(16),
             child: Text(
-              'Connect to the seller\'s Wi-Fi or hotspot, then scan the code on their "Sell this video" screen.',
-              style: TextStyle(color: UkoColors.text),
+              '• Connect to the seller\'s Wi-Fi or hotspot.\n'
+              '• Scan the QR code on their "Sell this video" screen.\n'
+              '• Pay with M-PESA to download the video to Offline Downloads.',
+              style: TextStyle(color: UkoColors.text, height: 1.5),
             ),
           ),
           Expanded(

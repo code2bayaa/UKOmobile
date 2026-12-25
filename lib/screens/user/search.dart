@@ -119,46 +119,65 @@ class _SearchScreenState extends State<SearchScreen> {
     if (Api.edenSearch.isEmpty) return;
     final data = await Http.postJson(Api.edenSearch, {'search': search});
     if (data is! Map || !mounted || gen != _generation) return;
-    for (final row in const [('movies', 'eden movies', 'movie'), ('tv', 'eden series', 'tv')]) {
-      _putRow(gen, {
-        'index': row.$2,
-        'results': asMapList(data[row.$1]),
-        'type': row.$3,
-        'eden': true,
-        'name': search,
-      });
+    for (final row in const [('movies', 'movies', 'movie'), ('tv', 'tv', 'tv'), ('people', 'people', 'person')]) {
+      final edenItems = asMapList(data[row.$1]).map((e) => {...e, 'eden': true}).toList();
+      _mergeCategoryRow(
+        gen,
+        index: row.$2,
+        name: search,
+        type: row.$3,
+        edenResults: edenItems,
+      );
     }
   }
 
-  /// Replaces (or drops, when it has no results) one titled row, leaving the others.
-  void _putRow(int gen, Map<String, dynamic> row) {
+  /// Merges Eden and TMDB results into one category row (movies | tv | people) regardless of finish order.
+  void _mergeCategoryRow(
+    int gen, {
+    required String index,
+    required String name,
+    required String type,
+    List<Map<String, dynamic>>? edenResults,
+    List<Map<String, dynamic>>? tmdbResults,
+    dynamic page,
+    dynamic totalPages,
+    String? api,
+  }) {
     if (!mounted || gen != _generation) return;
     setState(() {
-      final updated = _content.where((s) => s['index'] != row['index']).toList();
-      if (asMapList(row['results']).isNotEmpty) updated.add(row);
-      _content = updated;
-    });
-  }
+      final list = [..._content];
+      final existingIndex = list.indexWhere((s) => s['index'] == index);
+      final existing = existingIndex > -1 ? list[existingIndex] : null;
+      final sameQuery = existing != null && existing['name'] == name;
 
-  void _upsert(int gen, _Run run, String search, List<Map<String, dynamic>> results, dynamic page, dynamic totalPages) {
-    if (!mounted || gen != _generation) return;
-    setState(() {
-      final updated = [..._content];
-      final existing = updated.indexWhere((s) => s['index'] == run.index);
-      if (existing > -1) {
-        updated[existing] = {...updated[existing], 'results': results};
-      } else {
-        updated.add({
-          'index': run.index,
-          'results': results,
-          'page': page,
-          'total_pages': totalPages,
-          'type': run.type,
-          'name': search,
-          'api': run.api,
-        });
+      final nextEden = edenResults ?? (sameQuery ? asMapList(existing['edenResults']) : <Map<String, dynamic>>[]);
+      final nextTmdb = tmdbResults ?? (sameQuery ? asMapList(existing['tmdbResults']) : <Map<String, dynamic>>[]);
+      final combined = [...nextEden, ...nextTmdb];
+
+      if (combined.isEmpty) {
+        if (existingIndex > -1) list.removeAt(existingIndex);
+        _content = list;
+        return;
       }
-      _content = updated;
+
+      final nextRow = <String, dynamic>{
+        'index': index,
+        'name': name,
+        'type': type,
+        'edenResults': nextEden,
+        'tmdbResults': nextTmdb,
+        'results': combined,
+        'page': page ?? (sameQuery ? existing['page'] : 1),
+        'total_pages': totalPages ?? (sameQuery ? existing['total_pages'] : 0),
+        'api': api ?? (sameQuery ? existing['api'] : null),
+      };
+
+      if (existingIndex > -1) {
+        list[existingIndex] = nextRow;
+      } else {
+        list.add(nextRow);
+      }
+      _content = list;
     });
   }
 
@@ -173,9 +192,27 @@ class _SearchScreenState extends State<SearchScreen> {
       if (data is! Map) return;
       final results = asMapList(data['results']);
       if (results.isNotEmpty) {
-        _upsert(gen, run, search, results, run.page, data['total_pages']);
+        _mergeCategoryRow(
+          gen,
+          index: run.index,
+          name: search,
+          type: run.type,
+          tmdbResults: results,
+          page: run.page,
+          totalPages: data['total_pages'],
+          api: run.api,
+        );
       } else {
-        _putRow(gen, {'index': run.index, 'results': <Map<String, dynamic>>[], 'name': search});
+        _mergeCategoryRow(
+          gen,
+          index: run.index,
+          name: search,
+          type: run.type,
+          tmdbResults: const [],
+          page: run.page,
+          totalPages: 0,
+          api: run.api,
+        );
       }
 
       final inserted = await Http.postJson(run.insert, {
@@ -203,7 +240,16 @@ class _SearchScreenState extends State<SearchScreen> {
     if (selectData is Map && (selectData['error'] == 'insert movies' || selectData['error'] == 'no records found')) {
       await freshFetch();
     } else if (selectData is Map && truthy(selectData['success']) && asMapList(selectData['results']).isNotEmpty) {
-      _upsert(gen, run, search, asMapList(selectData['results']), selectData['page'], selectData['total_pages']);
+      _mergeCategoryRow(
+        gen,
+        index: run.index,
+        name: search,
+        type: run.type,
+        tmdbResults: asMapList(selectData['results']),
+        page: selectData['page'],
+        totalPages: selectData['total_pages'],
+        api: run.api,
+      );
     } else {
       await freshFetch();
     }
@@ -215,7 +261,15 @@ class _SearchScreenState extends State<SearchScreen> {
     final id = item.idInt;
     if (eden) {
       // Eden detail pages are phone-side only (open to guests)
-      Nav.push(context, type == 'tv' ? Routes.tvEden : Routes.moviesEden, {'id': id});
+      switch (type) {
+        case 'tv':
+          Nav.push(context, Routes.tvEden, {'id': id});
+        case 'person':
+        case 'people':
+          Nav.push(context, Routes.edenPeopleId, {'id': id, 'person_id': item['person_id'], 'eden': true});
+        default:
+          Nav.push(context, Routes.moviesEden, {'id': id});
+      }
       return;
     }
     switch (type) {
@@ -232,7 +286,8 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
-  Widget _renderMovie(Map<String, dynamic> s, String type, double width, {bool eden = false}) {
+  Widget _renderMovie(Map<String, dynamic> s, String type, double width) {
+    final eden = s['eden'] == true;
     final title = or([s['name'], s['title'], s['original_name'], s['original_title']]) ?? '';
     final rd = s['release_date'], fd = s['first_air_date'];
     final year = (rd is String && rd.isNotEmpty)
@@ -252,7 +307,7 @@ class _SearchScreenState extends State<SearchScreen> {
               height: 180,
               width: double.infinity,
               child: eden
-                  ? EdenImage(path: or([s['poster_path'], s['backdrop_path']]) as String?)
+                  ? EdenImage(path: or([s['profile_path'], s['poster_path'], s['backdrop_path']]) as String?)
                   : Picture(picture: or([s['profile_path'], s['poster_path'], s['backdrop_path']]) as String?),
             ),
             SizedBox(
@@ -289,7 +344,6 @@ class _SearchScreenState extends State<SearchScreen> {
     final itemWidth = MediaQuery.of(context).size.width * 0.45;
     final results = asMapList(item['results']);
     final type = (or([item['type'], 'movies'])).toString();
-    final eden = item['eden'] == true;
     return Padding(
       padding: const EdgeInsets.only(top: 40),
       child: Column(
@@ -304,7 +358,7 @@ class _SearchScreenState extends State<SearchScreen> {
               itemCount: results.length,
               itemBuilder: (_, i) => Padding(
                 padding: const EdgeInsets.only(right: 6),
-                child: _renderMovie(results[i], type, itemWidth, eden: eden),
+                child: _renderMovie(results[i], type, itemWidth),
               ),
             ),
           ),

@@ -230,10 +230,13 @@ class _SellVideoScreenState extends State<SellVideoScreen> {
             border: Border.all(color: UkoColors.border),
           ),
           child: const Text(
-            'Buyer: connect to the same Wi-Fi as this phone (or to this phone\'s hotspot), open UKO > Downloads, tap the '
-            'scan button at the top and scan this code. The video is sent once their M-PESA payment is confirmed. '
-            'Keep this screen open until it finishes.',
-            style: TextStyle(color: UkoColors.text, fontSize: 13),
+            'Buyer instructions:\n'
+            '• Connect to the same Wi-Fi as this phone (or to this phone\'s hotspot).\n'
+            '• Open UKO > Offline Downloads and tap the scan button at the top.\n'
+            '• Scan this QR code and confirm M-PESA payment.\n'
+            '• The video will download straight to their Offline Downloads.\n'
+            '• Keep this screen open until the transfer finishes.',
+            style: TextStyle(color: UkoColors.text, fontSize: 13, height: 1.5),
           ),
         ),
         const SizedBox(height: 16),
