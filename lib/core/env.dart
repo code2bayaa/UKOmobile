@@ -138,8 +138,8 @@ class Env {
   static const String entryEnabled = String.fromEnvironment('ENTRY_ENABLED', defaultValue: 'true');
   // UKOshop "Post an ad" and Eden, opened from the drawer. Not in ../mobile/.env
   // yet, so they default to the live sites (localhost is useless on a phone).
-  static const String shopPostAd = String.fromEnvironment('SHOP_POST_AD', defaultValue: 'https://shop.uko-app.co.ke/post-ad');
-  static const String shopPostAdLive = String.fromEnvironment('SHOP_POST_AD_LIVE', defaultValue: 'https://shop.uko-app.co.ke/post-ad');
+  static const String shopPostAd = String.fromEnvironment('SHOP_POST_AD', defaultValue: 'https://uko-app.co.ke/post-ad');
+  static const String shopPostAdLive = String.fromEnvironment('SHOP_POST_AD_LIVE', defaultValue: 'https://uko-app.co.ke/post-ad');
   static const String eden = String.fromEnvironment('EDEN', defaultValue: 'https://eden.uko-app.co.ke');
   static const String edenLive = String.fromEnvironment('EDEN_LIVE', defaultValue: 'https://eden.uko-app.co.ke');
   // Eden's API (not its web site) - studio posters come from its public /cinema/poster.
